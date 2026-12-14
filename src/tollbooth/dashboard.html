@@ -57,6 +57,17 @@
   .legend i { display: inline-block; width: 14px; height: 0; border-top: 3px solid; margin-right: 6px;
     vertical-align: middle; }
   .tip div { display: flex; justify-content: space-between; gap: 12px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
+  .tabs button { border-color: var(--rule); padding: 8px 16px; font-weight: 600; }
+  .tabs button[aria-selected=true] { background: var(--series); border-color: var(--series); color: #ffffff; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px;
+    margin-top: 16px; }
+  .kpi { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 14px 16px; }
+  .kpi .label { color: var(--ink2); font-size: 13px; }
+  .kpi .value { font-size: 28px; font-weight: 650; line-height: 1.25; font-variant-numeric: tabular-nums; }
+  .kpi .sub { color: var(--ink2); font-size: 13px; }
+  details.fold > summary { color: var(--ink); font-size: 17px; font-weight: 600; margin: 0; }
+  details.fold > summary span { color: var(--ink2); font-size: 13px; font-weight: 400; margin-left: 8px; }
   details summary { cursor: pointer; color: var(--ink2); font-size: 13px; margin-top: 8px; }
   #error { color: var(--critical); }
   [hidden] { display: none !important; }
@@ -74,15 +85,17 @@
     <p class="note">A scenario replays a stress case in simulated time against the real admission
       core and a simulated backend, then checks the design's success criteria. The same seed
       always gives the same result.</p>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Scenario"></div>
     <div class="row" id="controls">
-      <label>Scenario <select id="scenario"></select></label>
       <label>Seed <input id="seed" type="number" min="0" value="1"></label>
       <span class="row" id="params"></span>
-      <button class="primary" id="run">Run</button>
+      <button class="primary" id="run">Run again</button>
     </div>
     <p class="note" id="about" style="margin-top:10px"></p>
     <p id="error" role="alert"></p>
   </section>
+
+  <div class="kpis" id="kpis" aria-live="polite"></div>
 
   <div id="result" hidden>
     <section>
@@ -116,11 +129,14 @@
     </section>
 
     <section>
-      <h2>Refusals the agents received</h2>
-      <p class="note">The first refusal of each kind in this run, exactly as an agent gets it.</p>
-      <table><thead><tr><th>Kind</th><th class="num">Count</th></tr></thead>
-        <tbody id="kinds"></tbody></table>
-      <div id="samples"></div>
+      <details class="fold">
+        <summary>Refusals the agents received <span id="refusals-count"></span></summary>
+        <p class="note" style="margin-top:8px">The first refusal of each kind in this run,
+          exactly as an agent gets it.</p>
+        <table><thead><tr><th>Kind</th><th class="num">Count</th></tr></thead>
+          <tbody id="kinds"></tbody></table>
+        <div id="samples"></div>
+      </details>
     </section>
   </div>
 
@@ -164,8 +180,15 @@ async function api(method, path, body) {
 }
 
 let scenarios = [];
+let current = "";
+function choose(name) {
+  current = name;
+  for (const tab of $("tabs").children) tab.setAttribute("aria-selected", String(tab.dataset.name === name));
+  showParams();
+  run();
+}
 function showParams() {
-  const chosen = scenarios.find((s) => s.name === $("scenario").value);
+  const chosen = scenarios.find((s) => s.name === current);
   $("about").textContent = chosen.description;
   $("params").replaceChildren(...Object.entries(chosen.params).map(([key, p]) =>
     el("label", { text: `${pretty(key)} (${p.low} to ${p.high})`, title: p.description },
@@ -259,7 +282,43 @@ function lineChart(host, legend, series) {
     document.createTextNode(s.name))));
 }
 
+// The three numbers that answer "did it hold?" for each scenario; a fourth card counts the checks.
+const KPIS = {
+  fanout: (s) => [
+    ["Budget spent", `${fmt(s.spent_units)} of ${fmt(s.budget_units)}`, `units, by ${fmt(s.agents)} subagents`],
+    ["Most the budget was exceeded by", `${fmt(s.max_overspend_units)} units`, "spent plus reserved, at any instant"],
+    ["Still reserved at the end", `${fmt(s.held_at_end_units)} units`, `${fmt(s.calls_stopped_at_estimate)} calls stopped at their estimate`],
+  ],
+  herd: (s, b) => [
+    ["Admitted on first return", `${fmt(s.first_return_admitted_pct)} %`, `plain rate limiter: ${fmt(b.first_return_admitted_pct)} %`],
+    ["Requests it took", fmt(s.requests_total), `plain rate limiter: ${fmt(b.requests_total)}`],
+    ["Peak backend utilization", `${fmt(s.max_utilization_pct)} %`, `${fmt(s.backend_timeouts)} backend timeouts`],
+  ],
+  overload: (s, b) => [
+    ["Completed within 1 s", `${fmt(s.completed_within_1s_pct_of_capacity)} %`, `of capacity; with no admission control: ${fmt(b.completed_within_1s_pct_of_capacity)} %`],
+    ["Load offered", `${fmt(s.offered_pct_of_capacity)} %`, "of backend capacity"],
+    ["Backend timeouts", fmt(s.backend_timeouts), `with no admission control: ${fmt(b.backend_timeouts)}`],
+  ],
+  brownout: (s) => [
+    ["Silent refusals", fmt(s.silent_refusals), `of ${fmt(s.returns_on_promise)} clients returning on a promise`],
+    ["Promises moved or withdrawn", fmt(s.promises_moved_or_revoked), "each owner was told on its next contact"],
+    ["Limit, before and after", `${fmt(s.limit_before_drop_units_per_s)} \u2192 ${fmt(s.limit_at_end_units_per_s)}`, `units/s; capacity fell to ${fmt(s.capacity_after_units_per_s)}`],
+  ],
+};
+function renderKpis(result) {
+  const pick = KPIS[result.name] || ((s) => Object.entries(s).slice(0, 3).map(([k, v]) => [pretty(k), fmt(v), ""]));
+  const passed = result.checks.filter((c) => c.passed).length;
+  const all = passed === result.checks.length;
+  const cards = [...pick(result.summary, result.baseline || {}),
+    ["Success criteria", `${all ? "\u2713" : "\u2717"} ${passed} of ${result.checks.length}`,
+      `${all ? "all passed" : "some failed"}: ${result.checks.map((c) => c.id).join(", ")}`]];
+  $("kpis").replaceChildren(...cards.map(([label, value, sub]) => el("div", { class: "kpi" },
+    el("div", { class: "label", text: label }), el("div", { class: "value", text: value }),
+    el("div", { class: "sub", text: sub }))));
+}
+
 function render(result) {
+  renderKpis(result);
   $("checks").replaceChildren(...result.checks.map((c) => el("tr", {},
     el("td", { text: c.id }), el("td", { text: c.claim }),
     el("td", { class: `verdict ${c.passed ? "pass" : "fail"}`, text: c.passed ? "✓ Pass" : "✗ Fail" }),
@@ -306,6 +365,9 @@ function render(result) {
   $("timeline").replaceChildren(...result.timeline.map((b) => el("tr", {},
     ...columns.map(([, key]) => el("td", { class: "num", text: fmt(b[key]) })))));
 
+  const kinds = Object.values(result.refusals_by_kind);
+  $("refusals-count").textContent =
+    `${fmt(kinds.reduce((a, b) => a + b, 0))} refusals of ${kinds.length} kinds`;
   $("kinds").replaceChildren(...Object.entries(result.refusals_by_kind).map(([kind, count]) =>
     el("tr", {}, el("td", { text: kind }), el("td", { class: "num", text: fmt(count) }))));
   $("samples").replaceChildren(...result.samples.flatMap((sample) => [
@@ -318,11 +380,13 @@ async function run() {
   for (const input of document.querySelectorAll("[data-param]")) {
     params[input.dataset.param] = Number(input.value);
   }
+  const asked = current;  // a slower answer for a tab the user has left is dropped
   $("run").disabled = true;
   $("error").textContent = "";
   try {
-    const { status, body } = await api("POST", `/v1/scenarios/${$("scenario").value}/run`,
+    const { status, body } = await api("POST", `/v1/scenarios/${current}/run`,
       { seed: Number($("seed").value), params });
+    if (asked !== current) return;
     if (status === 200) render(body);
     else $("error").textContent = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
   } catch (err) {
@@ -360,14 +424,15 @@ $("call").addEventListener("click", async () => {
   }
 });
 
-$("scenario").addEventListener("change", showParams);
 $("run").addEventListener("click", run);
 (async () => {
   scenarios = (await api("GET", "/v1/scenarios")).body;
-  $("scenario").replaceChildren(...scenarios.map((s) => el("option", { value: s.name, text: s.name })));
-  $("scenario").value = scenarios.some((s) => s.name === "herd") ? "herd" : scenarios[0].name;
-  showParams();
-  run();
+  $("tabs").replaceChildren(...scenarios.map((s) => {
+    const tab = el("button", { role: "tab", "data-name": s.name, "aria-selected": "false", text: s.name });
+    tab.addEventListener("click", () => choose(s.name));
+    return tab;
+  }));
+  choose(scenarios.some((s) => s.name === "overload") ? "overload" : scenarios[0].name);
 })();
 </script>
 </body>
