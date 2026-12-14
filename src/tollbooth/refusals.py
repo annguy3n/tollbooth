@@ -18,6 +18,8 @@ class Kind(StrEnum):
     COST_TOO_LARGE = "cost_too_large"
     BACKEND_FAILED = "backend_failed"
     ESTIMATE_EXCEEDED = "estimate_exceeded"
+    TOO_MANY_AGENTS = "too_many_agents"
+    TOO_MANY_IN_FLIGHT = "too_many_in_flight"
 
 
 class RetryKind(StrEnum):
@@ -301,4 +303,39 @@ def cost_too_large(cost: int, max_cost: int, lost: Lost | None) -> Refusal:
             NextStep("report_upward", "Tell the parent agent the query is too large to run."),
         ),
         lost=lost,
+    )
+
+
+def too_many_agents(agents: int, max_agents: int, lost: Lost | None) -> Refusal:
+    return _refusal(
+        Kind.TOO_MANY_AGENTS,
+        f"This task already has {agents} agents, the most one task may have, and this "
+        "agent_id is new to it. Agents the task already knows are still served.",
+        {"agents": agents, "max_agents_per_task": max_agents},
+        None,
+        RetryKind.NONE,
+        (
+            NextStep("reuse_agent_id", "Send the call under an agent_id this task already uses."),
+            NextStep("report_upward", "Or tell the parent agent the task has too many agents."),
+        ),
+        lost=lost,
+    )
+
+
+def too_many_in_flight(in_flight: int, max_in_flight: int) -> Refusal:
+    return _refusal(
+        Kind.TOO_MANY_IN_FLIGHT,
+        f"The service is already running {in_flight} backend calls, the most it runs at once. "
+        "Nothing was reserved or charged, and a reservation you hold is unchanged. "
+        "The retry time is an estimate.",
+        {"in_flight": in_flight, "max_in_flight": max_in_flight},
+        1.0,
+        RetryKind.HINT,
+        (
+            NextStep(
+                "wait_then_retry",
+                "Wait retry_after_s, then resend the same request; admission is not guaranteed.",
+            ),
+            NextStep("report_upward", "If it keeps happening, tell the parent agent."),
+        ),
     )

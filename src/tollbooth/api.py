@@ -2,6 +2,7 @@
 
 import math
 import random
+import threading
 from dataclasses import asdict
 from importlib import resources
 from typing import Annotated, Literal
@@ -12,9 +13,9 @@ from pydantic import BaseModel, Field
 
 from tollbooth.backend import Backend, BackendModel, BackendParams, SimulatedBackend
 from tollbooth.clock import Clock, SystemClock
-from tollbooth.errors import BadScenario, TaskNotFound
+from tollbooth.errors import BadScenario, TaskLimitReached, TaskNotFound
 from tollbooth.gate import Limits
-from tollbooth.ledger import Ledger, TaskSnapshot
+from tollbooth.ledger import Caps, Ledger, TaskSnapshot
 from tollbooth.refusals import Kind, LostPromise, Refusal, RetryKind
 from tollbooth.scenarios import SCENARIOS, run_scenario
 from tollbooth.service import Admission
@@ -30,6 +31,8 @@ _STATUS: dict[Kind, int] = {
     Kind.COST_TOO_LARGE: 413,
     Kind.BACKEND_FAILED: 502,
     Kind.ESTIMATE_EXCEEDED: 409,
+    Kind.TOO_MANY_AGENTS: 409,
+    Kind.TOO_MANY_IN_FLIGHT: 429,
 }
 
 DESCRIPTION = """
@@ -44,6 +47,9 @@ Admission control that agents can reason about.
 * **Refusals a model can act on.** Every refusal says why (`kind`), gives the numbers behind
   the decision, says what its `retry_after_s` is worth (`retry_after_kind`: `promise`, `hint`
   or `none`), and lists next steps.
+* **Bounded state.** The service is open, so it is capped: 1000 tasks (creating one more
+  evicts the oldest idle task), 1000 agents per task (`too_many_agents` for a new one), 500
+  backend calls at once (`too_many_in_flight`) and 2 scenario runs at once.
 * **A simulated backend.** Admitted calls run on a modelled database: 100 units/s of capacity,
   latency that climbs as it fills, and estimates that are sometimes too low (the call is then
   stopped at its estimate: `estimate_exceeded`).
@@ -220,13 +226,16 @@ def create_app(
     backend: Backend | None = None,
     limits: Limits | None = None,
     rng: random.Random | None = None,
+    caps: Caps | None = None,
 ) -> FastAPI:
     """Build the service. All state lives in this app instance; nothing is global."""
     clock = clock or SystemClock()
     if backend is None:
         backend = SimulatedBackend(BackendModel(BackendParams(), rng or random.Random()), clock)
-    ledger = Ledger()
-    admission = Admission(ledger, backend, clock, limits=limits)
+    caps = caps or Caps()
+    ledger = Ledger(caps)
+    admission = Admission(ledger, backend, clock, limits=limits, max_in_flight=caps.max_in_flight)
+    scenario_slots = threading.Semaphore(caps.max_scenario_runs)
     dashboard = resources.files("tollbooth").joinpath("dashboard.html").read_text(encoding="utf-8")
     app = FastAPI(title="Tollbooth", version="0.1.0", description=DESCRIPTION)
     not_found: dict[int | str, dict[str, object]] = {
@@ -236,6 +245,10 @@ def create_app(
     @app.exception_handler(TaskNotFound)
     async def task_not_found(request: Request, exc: Exception) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(TaskLimitReached)
+    async def task_limit_reached(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.get("/", include_in_schema=False)
     async def root() -> HTMLResponse:
@@ -264,7 +277,8 @@ def create_app(
             **not_found,
             409: {
                 "model": RefusalOut,
-                "description": "Refused: `budget_exhausted`, or `estimate_exceeded` (the call ran, "
+                "description": "Refused: `budget_exhausted`, `too_many_agents`, or "
+                "`estimate_exceeded` (the call ran, "
                 "needed more than its estimate and was stopped there).",
             },
             413: {"model": RefusalOut, "description": "Refused: `cost_too_large`."},
@@ -315,10 +329,17 @@ def create_app(
         the run is CPU work, so it stays off the event loop."""
         if name not in SCENARIOS:
             return JSONResponse({"detail": f"unknown scenario {name!r}"}, status_code=404)
+        if not scenario_slots.acquire(blocking=False):  # fail fast: never queue CPU work
+            return JSONResponse(
+                {"detail": "too many scenario runs at once; try again in a few seconds"},
+                status_code=429,
+            )
         try:
             result = run_scenario(name, body.seed, body.params)
         except BadScenario as exc:
             return JSONResponse({"detail": str(exc)}, status_code=422)
+        finally:
+            scenario_slots.release()
         return JSONResponse(
             {
                 "name": result.name,

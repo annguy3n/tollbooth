@@ -7,7 +7,7 @@ the hold happen in one step, with no await between them.
 import itertools
 from dataclasses import dataclass, field
 
-from tollbooth.errors import TaskNotFound, UnknownHold
+from tollbooth.errors import TaskLimitReached, TaskNotFound, UnknownHold
 
 
 @dataclass(slots=True, frozen=True)
@@ -39,7 +39,31 @@ class BudgetRefused:
     cost: int
 
 
-type Reservation = Hold | BudgetRefused
+@dataclass(slots=True, frozen=True)
+class AgentsRefused:
+    """The task already has its maximum number of agents and this one would be new."""
+
+    agents: int
+    max_agents: int
+
+
+type Reservation = Hold | BudgetRefused | AgentsRefused
+
+
+@dataclass(slots=True, frozen=True)
+class Caps:
+    """Bounds on what the service keeps (I8). Reaching one is explicit, never silent growth."""
+
+    max_tasks: int = 1000  # creating one more evicts the oldest task with nothing reserved
+    max_agents_per_task: int = 1000  # new agents are refused; known ones are still served
+    max_in_flight: int = 500  # backend calls running at once
+    max_scenario_runs: int = 2  # scenario runs at once
+
+    def __post_init__(self) -> None:
+        if min(self.max_tasks, self.max_agents_per_task, self.max_in_flight) < 1:
+            raise ValueError("max_tasks, max_agents_per_task and max_in_flight must be at least 1")
+        if self.max_scenario_runs < 0:
+            raise ValueError("max_scenario_runs cannot be negative")
 
 
 @dataclass(slots=True)
@@ -48,10 +72,12 @@ class _Task:
     spent: int = 0
     held: int = 0
     spent_by_agent: dict[str, int] = field(default_factory=dict)
+    agents: set[str] = field(default_factory=set)  # every agent that has reserved budget here
 
 
 class Ledger:
-    def __init__(self) -> None:
+    def __init__(self, caps: Caps | None = None) -> None:
+        self._caps = caps or Caps()
         self._tasks: dict[str, _Task] = {}
         self._holds: dict[int, Hold] = {}
         self._ids = itertools.count(1)
@@ -59,6 +85,16 @@ class Ledger:
     def create(self, budget: int) -> TaskSnapshot:
         if budget <= 0:
             raise ValueError(f"budget must be positive, got {budget}")
+        if len(self._tasks) >= self._caps.max_tasks:
+            # Oldest first (dicts keep insertion order). A task with budget reserved has a call
+            # in flight or a promise outstanding, and its hold must still be able to settle.
+            idle = next((key for key, task in self._tasks.items() if task.held == 0), None)
+            if idle is None:
+                raise TaskLimitReached(
+                    f"the service holds its maximum of {self._caps.max_tasks} tasks and every "
+                    "one has budget reserved; try again shortly"
+                )
+            del self._tasks[idle]
         task_id = f"t_{next(self._ids)}"
         self._tasks[task_id] = _Task(budget)
         return self.snapshot(task_id)
@@ -76,6 +112,10 @@ class Ledger:
         if cost <= 0:
             raise ValueError(f"cost must be positive, got {cost}")
         task = self._task(task_id)
+        if agent_id not in task.agents:
+            if len(task.agents) >= self._caps.max_agents_per_task:
+                return AgentsRefused(len(task.agents), self._caps.max_agents_per_task)
+            task.agents.add(agent_id)
         if task.spent + task.held + cost > task.budget:
             return BudgetRefused(self.snapshot(task_id), cost)
         task.held += cost

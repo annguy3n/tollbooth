@@ -352,9 +352,18 @@ split so that something a reviewer can open exists early and the outage work com
 - Acceptance: S4 (b) passes over 200 seeds.
 - Tests: outage open and reopen.
 
-### Slice 4D: caps
+### Slice 4D: caps (I8)
 
-- Scope: `DELETE /v1/tasks/{id}`, caps and eviction.
+- Scope **[decided 2026-12-14]**: 1000 tasks, and creating one more evicts the oldest task
+  that has nothing reserved (503 if every task has); 1000 agents per task, refusing only
+  agents new to the task (`too_many_agents`, 409); lost-promise notes capped, oldest evicted on
+  insert; 500 backend calls in flight, counted without blocking and refused at once
+  (`too_many_in_flight`, 429, a hint); 2 scenario runs at once (429). Scenarios model each
+  client as an agent, so they run with their own agent cap above the event cap.
+- When the in-flight cap trips, a caller returning on a promise is refused too, with a hint;
+  its promise is untouched and stays redeemable inside its window. This is the one case where
+  I3 gives way, and the cap is sized as a backstop far above what the rate limit admits.
+- Not built: `DELETE /v1/tasks/{id}`.
 - Tests: I8 tests at each cap.
 
 ### Slice 5B: live controls

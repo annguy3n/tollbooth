@@ -8,7 +8,7 @@ from tollbooth.controller import Controller, LoopParams
 from tollbooth.errors import TransportError
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Ledger, TaskSnapshot
-from tollbooth.refusals import Refusal, backend_failed, estimate_exceeded
+from tollbooth.refusals import Refusal, backend_failed, estimate_exceeded, too_many_in_flight
 
 
 @dataclass(slots=True, frozen=True)
@@ -32,6 +32,7 @@ class Admission:
         limits: Limits | None = None,
         loop: LoopParams | None = None,
         call_timeout_s: Seconds = 5.0,
+        max_in_flight: int = 500,
     ) -> None:
         limits = limits or Limits()
         self._ledger = ledger
@@ -40,6 +41,8 @@ class Admission:
         self._backend = backend
         self._clock = clock
         self._call_timeout_s = call_timeout_s
+        self._max_in_flight = max_in_flight
+        self.in_flight = 0  # backend calls running now
 
     @property
     def limit(self) -> float:
@@ -52,6 +55,9 @@ class Admission:
         return self._ledger.snapshot(task_id)
 
     async def call(self, task_id: str, agent_id: str, cost: int) -> CallResult:
+        if self.in_flight >= self._max_in_flight:
+            # Fail fast, before anything is reserved: no queue forms behind a full backend.
+            return too_many_in_flight(self.in_flight, self._max_in_flight)
         now = self._clock.monotonic()
         # The feedback loop has no task of its own: the first call after a window ends closes it.
         limit = self._loop.advance(now)
@@ -62,6 +68,7 @@ class Admission:
             return reservation
         self._loop.admitted(cost)
         consumed, exceeded, failure = 0, False, None
+        self.in_flight += 1
         try:
             async with self._clock.timeout(self._call_timeout_s):
                 ran = await self._backend.run(cost)
@@ -73,6 +80,7 @@ class Admission:
             failure = str(exc)
         finally:
             # Runs on success, failure and cancellation alike: the hold is released exactly once.
+            self.in_flight -= 1
             self._ledger.settle(reservation, consumed)
         self._loop.completed(self._clock.monotonic() - now)  # not reached on cancellation
         task = self._ledger.snapshot(task_id)

@@ -15,7 +15,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 
 from tollbooth.clock import Seconds
-from tollbooth.ledger import BudgetRefused, Hold, Ledger
+from tollbooth.ledger import AgentsRefused, BudgetRefused, Hold, Ledger
 from tollbooth.refusals import (
     Lost,
     LostPromise,
@@ -26,6 +26,7 @@ from tollbooth.refusals import (
     overloaded,
     rate_limited,
     too_early,
+    too_many_agents,
 )
 
 _EPS: Seconds = 1e-6  # a client that waits exactly its retry_after is on time, despite floats
@@ -86,9 +87,10 @@ type _Key = tuple[str, str]  # (task_id, agent_id)
 
 
 class Gate:
-    def __init__(self, ledger: Ledger, limits: Limits) -> None:
+    def __init__(self, ledger: Ledger, limits: Limits, *, max_notes: int = 10_000) -> None:
         self._ledger = ledger
         self._limits = limits
+        self._max_notes = max_notes
         self._tokens = limits.burst_units
         self._refilled_at: Seconds | None = None
         self._slots: deque[_Slot] = deque()  # in time order: laid end to end
@@ -132,6 +134,8 @@ class Gate:
         if cost > limits.max_cost:
             return cost_too_large(cost, limits.max_cost, lost)
         hold = self._ledger.reserve(task_id, agent_id, cost)
+        if isinstance(hold, AgentsRefused):
+            return too_many_agents(hold.agents, hold.max_agents, lost)
         if isinstance(hold, BudgetRefused):
             return budget_exhausted(hold.task, cost, lost)
         available = self._tokens
@@ -171,6 +175,8 @@ class Gate:
         # the release and the reserve, so the smaller reserve always fits.
         self._ledger.settle(promise.hold, 0)
         hold = self._ledger.reserve(promise.hold.task_id, promise.hold.agent_id, cost)
+        if isinstance(hold, AgentsRefused):  # cannot happen: this agent already holds a promise
+            return too_many_agents(hold.agents, hold.max_agents, None)
         if isinstance(hold, BudgetRefused):
             return budget_exhausted(hold.task, cost)
         return hold
@@ -191,6 +197,8 @@ class Gate:
         expired_at = promise.expires_at if why is LostPromise.EXPIRED else None
         self._lost.pop(key, None)  # re-inserted last, so the notes stay in time order
         self._lost[key] = _Lost(why, expired_at, now)
+        while len(self._lost) > self._max_notes:  # bounded: the oldest note goes first
+            del self._lost[next(iter(self._lost))]
 
     def sweep(self, now: Seconds) -> None:
         """Expire promises whose window has closed, releasing their budget holds."""
@@ -204,6 +212,11 @@ class Gate:
             if now - self._lost[key].noted_at <= _NOTE_TTL:
                 break
             del self._lost[key]
+
+    @property
+    def notes(self) -> int:
+        """How many lost promises are being remembered for their owners."""
+        return len(self._lost)
 
     @property
     def limit(self) -> float:

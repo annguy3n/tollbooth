@@ -19,3 +19,7 @@ class UnknownHold(TollboothError):
 
 class BadScenario(TollboothError, ValueError):
     """A scenario request names no scenario, or a parameter that is unknown or out of range."""
+
+
+class TaskLimitReached(TollboothError):
+    """The service holds its maximum number of tasks and every one has budget reserved."""

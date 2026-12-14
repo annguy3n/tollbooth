@@ -19,7 +19,7 @@ from tollbooth.clock import Seconds
 from tollbooth.controller import Controller, LoopParams
 from tollbooth.errors import BadScenario
 from tollbooth.gate import Gate, Limits
-from tollbooth.ledger import Ledger
+from tollbooth.ledger import Caps, Ledger
 from tollbooth.refusals import Kind, Refusal, RetryKind, backend_failed, estimate_exceeded
 
 type Number = int | float
@@ -28,6 +28,9 @@ type GateFactory = Callable[[Ledger, Limits], Gate]
 _LATE_S: Seconds = 0.5  # agents come back up to this long after the time they were given
 _HORIZON_S: Seconds = 900.0  # nothing is simulated past this
 _MAX_EVENTS = 60_000  # nor past this many events: a run on the public service stays cheap
+# A scenario models each client as an agent of one task, so its cap sits above anything a run
+# can create: every agent costs at least one event.
+_SCENARIO_CAPS = Caps(max_tasks=10, max_agents_per_task=100_000)
 
 
 @dataclass(slots=True, frozen=True)
@@ -112,7 +115,7 @@ class _World(_Loop):
     ) -> None:
         super().__init__()
         self.rng = random.Random(seed)
-        self.ledger = Ledger()
+        self.ledger = Ledger(_SCENARIO_CAPS)
         self.gate = gate_factory(self.ledger, limits)
         self.model = BackendModel(backend, random.Random(self.rng.getrandbits(64)))
         self.controller = Controller(LoopParams(), limits.limit_units_per_s)
