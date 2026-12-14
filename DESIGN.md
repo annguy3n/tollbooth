@@ -77,6 +77,64 @@ Throwaway code in `spike/` (git-ignored). What each one changed in the design:
 
 ## How it works
 
+**Architecture.** One process. The admission core is synchronous and takes `now` as an
+argument; two drivers call it: the live service on real time, and the scenario engine on
+simulated time. Each scenario run builds its own copy of the core and shares nothing with the
+live service.
+
+```mermaid
+flowchart TB
+    agents["Agents: subagents of a task"]
+    reviewer["Reviewer's browser"]
+
+    subgraph process["One process on Render: state in memory"]
+        api["api.py: FastAPI, request and response models, HTTP status per kind"]
+        dash["dashboard.html: scenario tabs, charts"]
+
+        subgraph live["Live path, real time through Clock"]
+            svc["service.py: Admission.call, the only async path"]
+            sim["backend.py: SimulatedBackend, sleeps on the clock"]
+        end
+
+        subgraph core["Admission core: synchronous, takes now, never reads a clock"]
+            ledger["ledger.py: budgets, holds, caps, eviction"]
+            gate["gate.py: two lanes, promises"]
+            loop["controller.py: feedback loop, sets the limit"]
+            breaker["outage.py: outage block, health check"]
+            refusals["refusals.py: kinds, one refusal schema"]
+        end
+
+        subgraph simulated["Scenario path, simulated time from a seed"]
+            scen["scenarios.py: event loop, five scenarios, checks"]
+        end
+
+        model["backend.py: BackendModel, latency = unloaded / (1 - utilization)"]
+    end
+
+    agents -->|"POST /v1/tasks, POST /v1/tasks/{id}/calls"| api
+    reviewer -->|"GET /, /docs"| api
+    reviewer -->|"POST /v1/scenarios/{name}/run"| api
+    api --> dash
+    api --> svc
+    api -->|"worker thread, at most 2 runs"| scen
+    svc --> ledger
+    svc --> gate
+    svc --> loop
+    svc --> breaker
+    svc -->|"run(cost), 5 s timeout"| sim
+    sim --> model
+    scen -->|"its own core per run"| core
+    scen --> model
+    gate --> ledger
+    gate --> refusals
+    loop -.->|"new limit"| gate
+    breaker -.->|"revoke all promises"| gate
+```
+
+Solid arrows are calls. Dotted arrows are effects the service (or the scenario engine) carries
+from one core part to another: the loop's new limit is handed to the gate, and when the outage
+block trips, the gate is told to revoke every promise.
+
 **Cost units.** Every call declares `cost`, an integer guesstimate in abstract units (think rows
 scanned).
 
@@ -149,6 +207,45 @@ a client that just waits and resends the same request redeems it; no token needs
 - Asking for a larger cost than promised forfeits the promise: `lost_promise: forfeited`.
 - Promise times are quoted against 0.7 x the current limit, so one cut by the feedback loop
   (below) never breaks a promise that was already made.
+
+**Life of a request and its promise.** One machine per `(task_id, agent_id)`. Budget is held
+from the moment a call is admitted or promised until it is settled, expired, forfeited or
+revoked; every exit releases the hold exactly once (I2).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Deciding: POST calls
+
+    Deciding --> Refused: budget_exhausted, cost_too_large, too_many_agents, overloaded, too_many_in_flight, backend_unavailable
+    Deciding --> Running: a token is free in the immediate lane, budget held
+    Deciding --> Promised: rate_limited, a slot and the budget are held
+
+    Promised --> Promised: back early, too_early, same promise
+    Promised --> Moved: the limit is cut and the slot is no longer on time
+    Moved --> Promised: next contact is told capacity_reduced, with the new time
+    Promised --> Running: back inside the window, redeemed
+    Moved --> Running: back inside the new window, redeemed
+    Promised --> Lost: window closed, expired
+    Promised --> Lost: asked for more than promised, forfeited
+    Promised --> Lost: cut pushes the slot past max_wait_s, revoked
+    Promised --> Lost: outage block trips, revoked
+    Moved --> Lost: expired or revoked the same way
+
+    Lost --> Deciding: next contact is a new request and is told lost_promise, once
+
+    Running --> Settled: finished, charged what it consumed
+    Running --> Settled: reached its hold, estimate_exceeded, charged the hold
+    Running --> Settled: failed or timed out, backend_failed, charged nothing
+    Running --> Settled: cancelled, charged nothing
+
+    Refused --> [*]
+    Settled --> [*]
+```
+
+`Lost` holds nothing: the budget hold and the slot are released when the promise is lost, and
+only a note remains so the owner can be told. `Moved` is a promise like any other, flagged
+until its owner has heard about the new time. The outage block has its own two states, open
+and blocked, described under Outage below.
 
 **When a promise cannot be kept** **[decided: new `retry_after` plus a reason]**. The client
 learns it on its next contact, early or on time, and `kind` is:
