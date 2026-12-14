@@ -27,6 +27,7 @@ def test_fanout_holds_the_budget_criteria(seed: int) -> None:
     assert {"S1a", "S1b", "S1c"} <= {c.id for c in result.checks}
     assert result.summary["max_overspend_units"] == 0
     assert result.summary["held_at_end_units"] == 0
+    assert result.summary["agents_told_budget_empty"] == 50
     assert 0 < result.summary["spent_units"] <= 1000
     assert result.refusals_by_kind.get("budget_exhausted", 0) >= 50  # every agent is told
 

@@ -282,22 +282,23 @@ function lineChart(host, legend, series) {
     document.createTextNode(s.name))));
 }
 
-// The three numbers that answer "did it hold?" for each scenario; a fourth card counts the checks.
+// The numbers that answer "did it hold?" for each scenario; a fourth card counts the checks.
 const KPIS = {
   fanout: (s) => [
     ["Budget spent", `${fmt(s.spent_units)} of ${fmt(s.budget_units)}`, `units, by ${fmt(s.agents)} subagents`],
     ["Most the budget was exceeded by", `${fmt(s.max_overspend_units)} units`, "spent plus reserved, at any instant"],
-    ["Still reserved at the end", `${fmt(s.held_at_end_units)} units`, `${fmt(s.calls_stopped_at_estimate)} calls stopped at their estimate`],
+    ["Agents told the budget is empty", `${fmt(s.agents_told_budget_empty)} of ${fmt(s.agents)}`, `${fmt(s.held_at_end_units)} units still reserved at the end`],
   ],
   herd: (s, b) => [
     ["Admitted on first return", `${fmt(s.first_return_admitted_pct)} %`, `plain rate limiter: ${fmt(b.first_return_admitted_pct)} %`],
-    ["Requests it took", fmt(s.requests_total), `plain rate limiter: ${fmt(b.requests_total)}`],
+    ["Total requests", fmt(s.requests_total), `plain rate limiter: ${fmt(b.requests_total)}`],
     ["Peak backend utilization", `${fmt(s.max_utilization_pct)} %`, `${fmt(s.backend_timeouts)} backend timeouts`],
   ],
   overload: (s, b) => [
     ["Completed within 1 s", `${fmt(s.completed_within_1s_pct_of_capacity)} %`, `of capacity; with no admission control: ${fmt(b.completed_within_1s_pct_of_capacity)} %`],
     ["Load offered", `${fmt(s.offered_pct_of_capacity)} %`, "of backend capacity"],
     ["Backend timeouts", fmt(s.backend_timeouts), `with no admission control: ${fmt(b.backend_timeouts)}`],
+    ["Clients turned away", fmt(s.clients_turned_away), "told the queue was too long, with a hint"],
   ],
   brownout: (s) => [
     ["Silent refusals", fmt(s.silent_refusals), `of ${fmt(s.returns_on_promise)} clients returning on a promise`],

@@ -313,6 +313,7 @@ def _fanout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> Sce
         "spent_units": end.spent,
         "held_at_end_units": end.held,
         "max_overspend_units": max(0, peak),
+        "agents_told_budget_empty": len(told),
         "requests_total": world.requests,
         "calls_admitted": len(world.admissions),
         "calls_stopped_at_estimate": tally["estimate_exceeded"],
