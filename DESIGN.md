@@ -345,7 +345,7 @@ is out of scope **[decided 2026-12-14]**; the live API is reachable from `/docs`
 | I2 | Conservation: a call is charged at most its hold, and each hold is released exactly once (settle, refund, expiry, revocation or cancellation), so `held` returns to 0 when nothing is in flight or promised. | Ledger sum checked after every step of the interleaving test; fault injection: backend hang, timeout, failure, and cancellation of the task running the call. |
 | I3 | A request that redeems a live promise inside its window is admitted, unless the in-flight cap is reached (then it is refused with a hint and keeps its promise). | Unit tests; the scenario checker in `herd` and `overload`; a test that a gate which breaks promises makes the checker fail. |
 | I4 | A client whose promise was moved, dropped or expired is told so on its next contact, through `kind` (`capacity_reduced`) or `lost_promise`; promises change only for `capacity_reduced`, `backend_unavailable`, forfeit or expiry. | Unit tests per reason; scenario checker counts silent refusals, must be 0. |
-| I5 | Only `retry_after_kind: promise` is backed by a reservation, and it always is; a single cut of the limit breaks no existing promise; with promises redeemed on time, admissions in any interval T are at most `burst + limit * T`. | Unit tests in the gate; `herd` checks utilization over 200 seeds. The planned property test was not written. |
+| I5 | Only `retry_after_kind: promise` is backed by a reservation, and it always is; a single cut of the limit breaks no existing promise; with promises redeemed on time, admissions in any interval T are at most `burst + limit * T`. | Unit tests in the gate; a seeded test over 200 seeds of random arrivals and costs at 3x overload (`test_promises_are_kept_and_the_limit_is_never_handed_out_twice`), at one fixed limit; a cut is covered by single-case unit tests, not over random limits; `herd` checks utilization over 200 seeds. |
 | I6 | Every refusal has `kind`, `message`, `numbers`, `retry_after_kind`, `next_steps`; `retry_after_s` is null exactly when `retry_after_kind` is `none`, and `retry_before_s` is present exactly when it is `promise`. | Enforced when a refusal is constructed, so one that breaks the rule cannot exist; the HTTP response model checks the shape. |
 | I7 | A scenario is a pure function of (name, seed, parameters). | Run twice, compare; lint already bans wall-clock reads. |
 | I8 | State is bounded: exceeding a cap is an explicit refusal, never unbounded growth. | Unit tests at each cap. |
@@ -455,8 +455,12 @@ in `HANDOFF.md`.
   latest was about 6 s late). The wait tool, which removes the problem, is deferred.
 - **The in-flight cap overrides a promise.** See Public exposure: a promise return is refused
   with a hint while 500 calls are running.
-- **Memory in the worst case.** 1000 tasks each with 1000 agents is a million agent ids, on
-  the order of 100 MB (estimated, not measured). The limit has no ceiling.
+- **Memory in the worst case.** Agent ids are never evicted on their own: a task refuses new
+  agents at 1000 and keeps the ones it has until the task itself is evicted. So 1000 tasks each
+  with 1000 agents is a million agent ids, on the order of 100 MB (estimated, not measured),
+  and an open service lets one visitor get there. The limit has no ceiling.
+- **Any visitor can evict other visitors' idle tasks** by creating 1000 tasks; an evicted task
+  answers 404 and its remaining budget is gone.
 - **A2, A3 and A6 cannot be settled inside this prototype.** The backend is a model, no model
   ran in a real tool loop, and `cost` was never derived from a real query plan.
 - A public service without accounts: anyone can create tasks and run scenarios, within the caps.

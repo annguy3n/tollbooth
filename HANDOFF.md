@@ -11,7 +11,7 @@ how it was built and checked, and what is known to be missing.
 |---|---|
 | Live URL | https://tollbooth-6n2d.onrender.com (dashboard at `/`, API reference at `/docs`) |
 | Repository | `github.com/annguy3n/tollbooth`, branch `main` |
-| Deployed commit | The commit that adds this file (`git log -1 -- HANDOFF.md`). It changes no code: the code is as of `cec6851`. |
+| Deployed commit | The commit that last changed this file (`git log -1 -- HANDOFF.md`). Commits after `cec6851` change documents only: the code is as of `cec6851`. |
 | Host | Render, free tier, one Docker instance, service id `srv-dcg3vjtbedkc73b95ffg` |
 
 ## Commands
@@ -116,7 +116,6 @@ Process decisions, as opposed to the architectural ones in `DESIGN.md`.
 | Wait endpoint | Validated by spike, deferred | `DESIGN.md`, Later |
 | `task_closed`, `DELETE /v1/tasks/{id}` | Not needed for S1 to S4 | `DESIGN.md`, Later |
 | S4 (c), storage going down | Needs durable storage; policy when it comes is fail closed | `DESIGN.md`, Later |
-| I5 property test | Planned, not written; covered by unit tests and `herd` | Known gaps below |
 | Hint for repeat no-shows | Noted, not built | `DESIGN.md`, Later |
 
 ## Render quirks
@@ -173,7 +172,14 @@ Not verified:
 
 Other gaps:
 
-- **No I5 property test.** I5 rests on gate unit tests and the `herd` utilization check.
+- **I5 is tested at one fixed limit.** A seeded test runs 200 seeds of random arrivals and costs
+  (`tests/test_gate.py`); cuts are covered by single-case unit tests, not over random limits.
+- **Agent ids are not evicted.** A task refuses new agents at 1000 and keeps the ones it has
+  until the task is evicted, so one visitor can fill 1000 tasks with 1000 agents each: about a
+  million ids, reachable in roughly two hours at the rate measured live (1,010 new agents in
+  7 s). There is no cap on agents across tasks.
+- **Task eviction is shared.** Any visitor who creates 1000 tasks evicts every other visitor's
+  idle tasks; those then answer 404.
 - **Refusal text is unpolished.** Unrounded floats (`retry_after_s: 0.0178...`), "needs 1 units".
 - **The limit has no ceiling** and climbs by 1 unit/s whenever more than half of it is used.
 - **`herd` at 2000 agents with cost 2 is cut off** at the 60,000-event cap; its checks pass on
@@ -193,8 +199,16 @@ Questions the agent asked that were never answered: none.
 
 ## Owner's judgment
 
-To be written by the owner.
+In the owner's words (2026-12-14), in the order given. The owner asked for three top risks and
+gave five items; the agent has read the first three as the top risks and all five as what this
+needs before real users. The owner gave no ranking by blast radius beyond the order.
 
-1. Top three risks, ranked by blast radius, and why:
-2. What this needs before real users touch it:
-3. Anything in the facts above the owner disagrees with:
+1. Outage behavior is verified by tests and not actual backend faults.
+2. We haven't built out durable storage yet.
+3. Still need to add auth.
+4. Still need to add quotas and rate limiting on our own endpoints.
+5. Real world validation, such as running against real databases and MCP servers and running a
+   multi-turn eval loop.
+
+Anything in the facts above the owner disagrees with: nothing stated. The owner asked whether
+agent ids are evicted like tasks; they are not (see Known gaps).
