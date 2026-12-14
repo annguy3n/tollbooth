@@ -11,7 +11,7 @@ how it was built and checked, and what is known to be missing.
 |---|---|
 | Live URL | https://tollbooth-6n2d.onrender.com (dashboard at `/`, API reference at `/docs`) |
 | Repository | `github.com/annguy3n/tollbooth`, branch `main` |
-| Deployed commit | The commit that last changed this file (`git log -1 -- HANDOFF.md`). Commits after `cec6851` change documents only: the code is as of `cec6851`. |
+| Deployed commit | The commit that last changed this file (`git log -1 -- HANDOFF.md`). The last code change is the total agent cap, in that same commit. |
 | Host | Render, free tier, one Docker instance, service id `srv-dcg3vjtbedkc73b95ffg` |
 
 ## Commands
@@ -41,7 +41,7 @@ Slices in the order they shipped. All 200 seeds of every scenario pass at the la
 | 5A. Dashboard | One static page, no build step: scenario tabs, KPI strip, criteria table, charts above a collapsible Numbers section, collapsible refusals | Page responds; manual browser checks of the live URL (dark mode, 800 px wide) |
 | 4A. Feedback loop and overload (S3) | The loop, a limit the gate can change, `overload` with the no-admission-control baseline | Loop unit tests; 200 seeds |
 | 4B. Brownout (S4a) | Promises moved or withdrawn on a cut (`capacity_reduced`), `brownout` | Rescheduling unit tests; I4; 200 seeds |
-| 4D. Caps (I8) | Tasks, agents per task, lost-promise notes, in-flight calls, concurrent scenario runs | A test at each cap; live: 1,010 new agents on one task, 4 scenario runs at once |
+| 4D. Caps (I8) | Tasks, agents per task and across all tasks, lost-promise notes, in-flight calls, concurrent scenario runs | A test at each cap; live: 1,010 new agents on one task, 4 scenario runs at once |
 | 4C. Outage (S4b) | The outage block, the health check, `backend_unavailable`, `outage` | Breaker unit tests; service tests with a switchable backend; 200 seeds |
 | Scenario review | Brownout recovery numbers; `outage` at 1.5x capacity; the overload note; herd `cost` 1 to 2 | 200 seeds; live dashboard |
 | Final review | Fixes: a timed-out health check reopened traffic; a call for an unknown task used up a health check; calls stopped at their estimate counted as completed work; failed calls counted as loop samples | A failing test first for each; 200 seeds |
@@ -144,7 +144,8 @@ Process decisions, as opposed to the architectural ones in `DESIGN.md`.
 
 Nothing here is end to end in the strict sense: the backend is simulated everywhere.
 
-Gate history: 23 runs, 22 green, 1 red (one strike, on the design commit), never tripped.
+Gate history: 27 runs, 25 green, 2 red (one strike on the design commit, one on a long line
+while adding the total agent cap), never tripped.
 
 ## Known gaps
 
@@ -163,8 +164,7 @@ Not verified:
 
 - The outage block, the in-flight cap and task eviction on the live service. The live backend
   never fails and the caps are far from reach, so these are covered by tests and scenarios only.
-- Memory at the caps. 1000 tasks with 1000 agents each is estimated at 100 MB or more on a
-  512 MB instance; not measured.
+- Memory at the caps. 100,000 agent ids is estimated at about 10 MB; not measured.
 - The dashboard in light mode, at narrow widths (brownout has six KPI cards), and its chart
   hover tooltips.
 - No independent code review of slices 3 onward; each was re-read by the agent that wrote it.
@@ -174,12 +174,11 @@ Other gaps:
 
 - **I5 is tested at one fixed limit.** A seeded test runs 200 seeds of random arrivals and costs
   (`tests/test_gate.py`); cuts are covered by single-case unit tests, not over random limits.
-- **Agent ids are not evicted.** A task refuses new agents at 1000 and keeps the ones it has
-  until the task is evicted, so one visitor can fill 1000 tasks with 1000 agents each: about a
-  million ids, reachable in roughly two hours at the rate measured live (1,010 new agents in
-  7 s). There is no cap on agents across tasks.
-- **Task eviction is shared.** Any visitor who creates 1000 tasks evicts every other visitor's
-  idle tasks; those then answer 404.
+- **Agent ids are capped at 100,000 across all tasks** (added last, after the owner asked). One
+  more evicts the oldest idle task and its ids, never the caller's own task. Covered by unit
+  tests only; not provoked on the live service.
+- **Task eviction is shared.** Any visitor who creates 1000 tasks, or registers 100,000 agent
+  ids, evicts other visitors' idle tasks; those then answer 404.
 - **Refusal text is unpolished.** Unrounded floats (`retry_after_s: 0.0178...`), "needs 1 units".
 - **The limit has no ceiling** and climbs by 1 unit/s whenever more than half of it is used.
 - **`herd` at 2000 agents with cost 2 is cut off** at the 60,000-event cap; its checks pass on
@@ -211,4 +210,5 @@ needs before real users. The owner gave no ranking by blast radius beyond the or
    multi-turn eval loop.
 
 Anything in the facts above the owner disagrees with: nothing stated. The owner asked whether
-agent ids are evicted like tasks; they are not (see Known gaps).
+agent ids are evicted like tasks; they were not, and a cap across all tasks was then added at
+the owner's request (see Known gaps).

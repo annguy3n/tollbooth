@@ -49,8 +49,9 @@ Admission control that agents can reason about.
   the decision, says what its `retry_after_s` is worth (`retry_after_kind`: `promise`, `hint`
   or `none`), and lists next steps.
 * **Bounded state.** The service is open, so it is capped: 1000 tasks (creating one more
-  evicts the oldest idle task), 1000 agents per task (`too_many_agents` for a new one), 500
-  backend calls at once (`too_many_in_flight`) and 2 scenario runs at once.
+  evicts the oldest idle task), 1000 agents per task (`too_many_agents` for a new one),
+  100,000 agents across all tasks (one more evicts the oldest idle task), 500 backend calls
+  at once (`too_many_in_flight`) and 2 scenario runs at once.
 * **An outage block.** When half the backend calls of the last 10 s have failed, calls are
   refused with `backend_unavailable` and promises are withdrawn. One real call every 2 s
   checks the backend; the first that succeeds reopens.

@@ -307,12 +307,25 @@ def cost_too_large(cost: int, max_cost: int, lost: Lost | None) -> Refusal:
     )
 
 
-def too_many_agents(agents: int, max_agents: int, lost: Lost | None) -> Refusal:
+def too_many_agents(
+    agents: int, max_agents: int, lost: Lost | None, service_wide: bool = False
+) -> Refusal:
+    if service_wide:
+        message = (
+            f"The service already remembers {agents} agents across all tasks, the most it "
+            "keeps, and this agent_id is new. Agents a task already knows are still served."
+        )
+        numbers: dict[str, int | float] = {"agents_total": agents, "max_agents_total": max_agents}
+    else:
+        message = (
+            f"This task already has {agents} agents, the most one task may have, and this "
+            "agent_id is new to it. Agents the task already knows are still served."
+        )
+        numbers = {"agents": agents, "max_agents_per_task": max_agents}
     return _refusal(
         Kind.TOO_MANY_AGENTS,
-        f"This task already has {agents} agents, the most one task may have, and this "
-        "agent_id is new to it. Agents the task already knows are still served.",
-        {"agents": agents, "max_agents_per_task": max_agents},
+        message,
+        numbers,
         None,
         RetryKind.NONE,
         (

@@ -39,7 +39,7 @@ _HORIZON_S: Seconds = 900.0  # nothing is simulated past this
 _MAX_EVENTS = 60_000  # nor past this many events: a run on the public service stays cheap
 # A scenario models each client as an agent of one task, so its cap sits above anything a run
 # can create: every agent costs at least one event.
-_SCENARIO_CAPS = Caps(max_tasks=10, max_agents_per_task=100_000)
+_SCENARIO_CAPS = Caps(max_tasks=10, max_agents_per_task=100_000, max_agents_total=100_000)
 
 
 @dataclass(slots=True, frozen=True)

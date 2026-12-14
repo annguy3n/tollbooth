@@ -41,10 +41,11 @@ class BudgetRefused:
 
 @dataclass(slots=True, frozen=True)
 class AgentsRefused:
-    """The task already has its maximum number of agents and this one would be new."""
+    """This agent would be new, and the task (or the whole service) has its maximum already."""
 
     agents: int
     max_agents: int
+    service_wide: bool = False  # the cap across all tasks, with no idle task left to evict
 
 
 type Reservation = Hold | BudgetRefused | AgentsRefused
@@ -56,12 +57,16 @@ class Caps:
 
     max_tasks: int = 1000  # creating one more evicts the oldest task with nothing reserved
     max_agents_per_task: int = 1000  # new agents are refused; known ones are still served
+    # Agent ids across all tasks: one more evicts the oldest idle task, the caller's excepted.
+    max_agents_total: int = 100_000
     max_in_flight: int = 500  # backend calls running at once
     max_scenario_runs: int = 2  # scenario runs at once
 
     def __post_init__(self) -> None:
         if min(self.max_tasks, self.max_agents_per_task, self.max_in_flight) < 1:
             raise ValueError("max_tasks, max_agents_per_task and max_in_flight must be at least 1")
+        if self.max_agents_total < 1:
+            raise ValueError("max_agents_total must be at least 1")
         if self.max_scenario_runs < 0:
             raise ValueError("max_scenario_runs cannot be negative")
 
@@ -81,20 +86,16 @@ class Ledger:
         self._tasks: dict[str, _Task] = {}
         self._holds: dict[int, Hold] = {}
         self._ids = itertools.count(1)
+        self.agents_total = 0  # agent ids remembered across all tasks
 
     def create(self, budget: int) -> TaskSnapshot:
         if budget <= 0:
             raise ValueError(f"budget must be positive, got {budget}")
-        if len(self._tasks) >= self._caps.max_tasks:
-            # Oldest first (dicts keep insertion order). A task with budget reserved has a call
-            # in flight or a promise outstanding, and its hold must still be able to settle.
-            idle = next((key for key, task in self._tasks.items() if task.held == 0), None)
-            if idle is None:
-                raise TaskLimitReached(
-                    f"the service holds its maximum of {self._caps.max_tasks} tasks and every "
-                    "one has budget reserved; try again shortly"
-                )
-            del self._tasks[idle]
+        if len(self._tasks) >= self._caps.max_tasks and not self._evict_oldest_idle():
+            raise TaskLimitReached(
+                f"the service holds its maximum of {self._caps.max_tasks} tasks and every "
+                "one has budget reserved; try again shortly"
+            )
         task_id = f"t_{next(self._ids)}"
         self._tasks[task_id] = _Task(budget)
         return self.snapshot(task_id)
@@ -115,7 +116,11 @@ class Ledger:
         if agent_id not in task.agents:
             if len(task.agents) >= self._caps.max_agents_per_task:
                 return AgentsRefused(len(task.agents), self._caps.max_agents_per_task)
+            while self.agents_total >= self._caps.max_agents_total:
+                if not self._evict_oldest_idle(keep=task_id):
+                    return AgentsRefused(self.agents_total, self._caps.max_agents_total, True)
             task.agents.add(agent_id)
+            self.agents_total += 1
         if task.spent + task.held + cost > task.budget:
             return BudgetRefused(self.snapshot(task_id), cost)
         task.held += cost
@@ -136,6 +141,19 @@ class Ledger:
             task.spent_by_agent[hold.agent_id] = (
                 task.spent_by_agent.get(hold.agent_id, 0) + consumed
             )
+
+    def _evict_oldest_idle(self, keep: str | None = None) -> bool:
+        """Drop the oldest task with nothing reserved, and its agent ids. False if there is none.
+
+        Oldest first: dicts keep insertion order. A task with budget reserved has a call in
+        flight or a promise outstanding, and its hold must still be able to settle.
+        """
+        for key, task in self._tasks.items():
+            if task.held == 0 and key != keep:
+                self.agents_total -= len(task.agents)
+                del self._tasks[key]
+                return True
+        return False
 
     def _task(self, task_id: str) -> _Task:
         try:

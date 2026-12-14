@@ -193,3 +193,59 @@ def test_no_scenario_can_reach_the_agent_cap() -> None:
     biggest = run_scenario("overload", 1, {"load_x": 4})
     assert "too_many_agents" not in biggest.refusals_by_kind
     assert "too_many_agents" not in run_scenario("herd", 1, {"agents": 2000}).refusals_by_kind
+
+
+def test_at_the_total_agent_cap_the_oldest_idle_task_makes_room() -> None:
+    ledger = Ledger(Caps(max_agents_total=3))
+    oldest, newer = ledger.create(100).task_id, ledger.create(100).task_id
+    for task, agent in ((oldest, "a"), (oldest, "b"), (newer, "c")):
+        hold = ledger.reserve(task, agent, 1)
+        assert isinstance(hold, Hold)
+        ledger.settle(hold, 1)
+
+    fourth = ledger.reserve(newer, "d", 1)  # a fourth id: the oldest idle task is evicted
+
+    assert isinstance(fourth, Hold)
+    with pytest.raises(TaskNotFound):
+        ledger.snapshot(oldest)
+    assert ledger.agents_total == 2  # c and d: the evicted task's ids are gone with it
+    assert ledger.snapshot(newer).spent == 1
+
+
+def test_at_the_total_agent_cap_with_nothing_to_evict_only_new_agents_are_refused() -> None:
+    ledger = Ledger(Caps(max_agents_total=2))
+    busy, caller = ledger.create(100).task_id, ledger.create(100).task_id
+    assert isinstance(ledger.reserve(busy, "a", 1), Hold)  # held: this task cannot be evicted
+    first = ledger.reserve(caller, "b", 1)
+    assert isinstance(first, Hold)
+    ledger.settle(first, 1)
+
+    refused = ledger.reserve(caller, "c", 1)  # the caller's own task is never evicted either
+
+    assert refused == AgentsRefused(agents=2, max_agents=2, service_wide=True)
+    assert ledger.snapshot(busy).held == 1
+    assert isinstance(ledger.reserve(caller, "b", 1), Hold)  # a known agent is still served
+
+
+def test_the_service_wide_agent_refusal_says_which_cap_it_is() -> None:
+    ledger = Ledger(Caps(max_agents_total=1))
+    gate, task = Gate(ledger, AMPLE), ledger.create(100).task_id
+    assert isinstance(gate.decide(0.0, task, "a", 1), Hold)
+
+    refusal = gate.decide(0.0, task, "b", 1)
+
+    assert isinstance(refusal, Refusal)
+    assert refusal.kind is Kind.TOO_MANY_AGENTS
+    assert refusal.numbers == {"agents_total": 1, "max_agents_total": 1}
+    assert "service" in refusal.message
+
+
+def test_evicting_a_task_at_the_task_cap_releases_its_agent_ids() -> None:
+    ledger = Ledger(Caps(max_tasks=1))
+    hold = ledger.reserve(ledger.create(100).task_id, "a", 1)
+    assert isinstance(hold, Hold)
+    ledger.settle(hold, 1)
+
+    ledger.create(100)
+
+    assert ledger.agents_total == 0

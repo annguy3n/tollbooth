@@ -136,7 +136,7 @@ class Gate:
             return cost_too_large(cost, limits.max_cost, lost)
         hold = self._ledger.reserve(task_id, agent_id, cost)
         if isinstance(hold, AgentsRefused):
-            return too_many_agents(hold.agents, hold.max_agents, lost)
+            return too_many_agents(hold.agents, hold.max_agents, lost, hold.service_wide)
         if isinstance(hold, BudgetRefused):
             return budget_exhausted(hold.task, cost, lost)
         available = self._tokens

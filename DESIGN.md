@@ -322,6 +322,9 @@ so.
 - 1000 tasks; creating one more evicts the oldest task with nothing reserved, and is refused
   with a 503 if every task has.
 - 1000 agents per task; only an agent new to the task is refused (`too_many_agents`).
+- 100,000 agent ids across all tasks **[decided 2026-12-14]**. One more evicts the oldest task
+  with nothing reserved, never the caller's own, and that task's ids go with it. If no task can
+  be evicted, the new agent is refused (`too_many_agents`); known agents are still served.
 - 500 backend calls in flight, counted without blocking and refused at once
   (`too_many_in_flight`) before anything is reserved. A caller returning on a promise is
   refused too, with a hint; its promise is untouched. This is the one case where I3 gives way,
@@ -374,7 +377,7 @@ in `HANDOFF.md`.
 | Loop samples | Timeouts count, failed calls do not | Every finished call |
 | Outage | Block at half the calls failing over 10 s; one real call every 2 s as the check | A separate health endpoint |
 | Timeouts and the outage block | Never count towards blocking, never reopen | Treating a timeout as a failure |
-| Caps | Evict the oldest idle task; refuse only new agents; fail fast on in-flight | Blocking queues or refusing known agents |
+| Caps | Evict the oldest idle task, at the task cap and at the total agent cap; refuse only new agents; fail fast on in-flight | Blocking queues or refusing known agents |
 | Time | Core is synchronous and takes `now`; live service injects `Clock` | Reading a clock in the core |
 | Scenarios | The real core on a heap-based event loop, seeded | `FakeClock` with a task per client |
 | Exposure | Public, no accounts, state in memory in one process | Auth, tenants, durable storage |
@@ -455,12 +458,12 @@ in `HANDOFF.md`.
   latest was about 6 s late). The wait tool, which removes the problem, is deferred.
 - **The in-flight cap overrides a promise.** See Public exposure: a promise return is refused
   with a hint while 500 calls are running.
-- **Memory in the worst case.** Agent ids are never evicted on their own: a task refuses new
-  agents at 1000 and keeps the ones it has until the task itself is evicted. So 1000 tasks each
-  with 1000 agents is a million agent ids, on the order of 100 MB (estimated, not measured),
-  and an open service lets one visitor get there. The limit has no ceiling.
-- **Any visitor can evict other visitors' idle tasks** by creating 1000 tasks; an evicted task
-  answers 404 and its remaining budget is gone.
+- **Memory in the worst case.** Agent ids are capped at 100,000 across all tasks, on the order
+  of 10 MB (estimated, not measured). Before that cap the bound was a million. The limit has no
+  ceiling.
+- **Any visitor can evict other visitors' idle tasks,** by creating 1000 tasks or by registering
+  100,000 agent ids; an evicted task answers 404 and its remaining budget is gone. Without
+  accounts there is no way to tell visitors apart.
 - **A2, A3 and A6 cannot be settled inside this prototype.** The backend is a model, no model
   ran in a real tool loop, and `cost` was never derived from a real query plan.
 - A public service without accounts: anyone can create tasks and run scenarios, within the caps.
