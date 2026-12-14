@@ -183,7 +183,8 @@ class _World(_Loop):
 
         def finish() -> None:
             self.ledger.settle(hold, outcome.consumed)
-            self.controller.completed(outcome.duration_s)
+            if outcome.status != "failed":  # a failure says nothing about load
+                self.controller.completed(outcome.duration_s)
             # Work the caller got: a call stopped at its estimate, failed or timed out is not.
             if outcome.status == "ok" and outcome.duration_s <= 1.0:
                 self.completed[int(self.now)] += cost

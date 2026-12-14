@@ -1,7 +1,8 @@
 Stage: prototype
 
-Status: FINAL, confirmed by the owner on 2026-12-14, including the review fixes. Lines marked
-**[decided]** record the owner's answers.
+Status: synced to the shipped code on 2026-12-14. Lines marked **[decided]** record the owner's
+answers. This file holds the design and its architectural decisions; what was built slice by
+slice, how it was built and verified, and the known gaps are in `HANDOFF.md`.
 
 # Tollbooth: agent-aware admission control
 
@@ -12,7 +13,7 @@ of commitment it is, and every refusal carries a kind, numbers and next steps.
 are all let in on the first try without overloading the backend; at 3x load the backend still
 does useful work at 65 % of its capacity; brownouts and outages never break a promise silently.
 All of it is checkable from a browser at a public URL.
-**Slice 1 proves** that a hosted URL is live inside the first 90 minutes, serving a real (thin)
+**Slice 1 proved** that a hosted URL is live inside the first 90 minutes, serving a real (thin)
 admission decision.
 
 ## Goal & non-goals
@@ -44,7 +45,7 @@ in simulated time over 200 seeds unless noted.
 | S1 | Even with 50 subagents calling against the same 1000-unit budget at once: (a) total spend never goes over by more than one call's estimate error; (b) no reserved budget is stuck at the end; (c) when the budget is empty, the refusal says the budget is empty. | `fanout`: (a) max of `spent - budget` over the run is <= the largest single estimate error (the design gives 0, see I1); (b) `held == 0` once every call has finished; (c) every refusal after exhaustion has kind `budget_exhausted` and states budget, spent, held, remaining. |
 | S2 | If 1000 agents hit the system at the same time and are told when to come back: (a) the backend is never overloaded; (b) 100 % of the agents that wait are let in on the first try. | `herd`: (a) backend utilization never exceeds 100 % in any 1 s window and no backend call times out; (b) of agents that return inside their window, the share admitted on that first return is exactly 100 %. |
 | S3 | At 3x the traffic the backend can handle, requests still complete within 1 s at more than 65 % of capacity. | `overload`: after warm-up, units completed per second by calls that took <= 1 s on the backend is > 65 % of the backend's true capacity. Time spent waiting on a `retry_after` is not counted. Measured with clients that wait as told **[decided 2026-12-14]**; see the no-show risk below. |
-| S4 | Handles: (a) backend brownout: never silently break a promise; may cut the traffic limit. (b) backend outage: if half the calls fail over 10 s, block traffic; reopen at the first successful check. (c) service storage going down gracefully. | `brownout`: silent refusals of waiting clients = 0, and the limit ends below the new capacity. `outage`: traffic is blocked within 10 s of the failure rate reaching 50 %, and resumes after the first successful check. (c) is deferred to Later; the policy when it comes is fail closed **[decided]**. |
+| S4 | Handles: (a) backend brownout: never silently break a promise; may cut the traffic limit. (b) backend outage: if half the calls fail over 10 s, block traffic; reopen at the first successful check. (c) service storage going down gracefully. | `brownout`: silent refusals of waiting clients = 0, and the limit ends below the new capacity; the time for timeouts to stop and the work completed afterwards are reported, not judged. `outage`: traffic is blocked within 10 s of the backend starting to fail, and resumes within one check interval of its recovery. (c) is deferred to Later; the policy when it comes is fail closed **[decided]**. |
 | S5 | Refusals a model can act on: kind, numbers, next steps. | Every refusal from the admission endpoint validates against one schema (I6). |
 | S6 | Hosted at a public URL; nothing to install. | Dashboard and `/docs` load in a browser; a scenario run twice with the same seed returns identical results. |
 
@@ -58,9 +59,21 @@ The owner's, in the owner's words, each with how this prototype treats it.
 | A2 | The simulated backend is a fair model of a real one under load | **Accepted by the owner as modelled below; not confirmable here.** Parameters are visible so a reviewer can judge. |
 | A3 | Models act on structured refusals better than on bare errors (429) | **Supported by a small spike, not confirmed.** Haiku and Sonnet subagents, 6 one-shot situations, 2 runs each: a good next step in 24 of 24 with structured refusals and 8 of 24 with bare errors (0 of 8 on the two budget cases). Small sample, questionnaire rather than a real tool loop, scoring rules written by the agent. Treated as supported, not confirmed **[decided]**; a proper LLM eval comes later. |
 | A4 | Models can wait if we give an appropriate `retry_after` | **Partly confirmed by spike (2026-12-14).** Four model subagents (2 Haiku, 2 Sonnet) were each given a real call on the live service that drew a 9 to 27 s promise, with no instruction to wait. All four waited the quoted time and were admitted. Only 2 of 4 got in on the first return: the other two waited through a background command, came back about 6 s late, and missed the 5 s promise window. So models do wait, but not precisely. Mitigation: a wait tool, validated but deferred **[decided]** (see Later). Rerun with a throwaway wait endpoint, same prompt, nothing said about the tool: all 4 found it in the refusal's next step, used it, and were admitted on the first return, 0 to 1.8 s after the slot opened (server log), inside the 5 s window. Four runs, one harness. |
-| A5 | One instance is enough for the demo | **Untested** until deployed. Render's free tier sleeps when idle: the first request after that is slow and state is reset (accepted). |
+| A5 | One instance is enough for the demo | **Held for the demo (2026-12-14).** One free Render instance served every scenario run and check made during the build; the largest scenario took under 3 s there. Not load-tested. The free tier sleeps when idle: the first request after that is slow and state is reset (accepted). |
 | A6 | We can give a reasonable up-front guesstimate of what a request will consume (for example from `EXPLAIN`: full table scan or not, size of the result) | **Assumed.** `cost` on every call is that guesstimate. The simulated backend draws actual consumption around it, with a visible error parameter. |
-| A7 | Service requests are cancellable | **Assumed.** Used to stop a call that reaches its hold, and to release everything when a client disconnects. |
+| A7 | Service requests are cancellable | **Partly built.** A call that reaches its hold is stopped there by the simulated backend. Cancelling the task that runs a call refunds its hold in full (tested). A real HTTP client disconnect does not cancel the handler, so that call completes and is charged. |
+
+### Spikes
+
+Throwaway code in `spike/` (git-ignored). What each one changed in the design:
+
+| Spike | Result | Design consequence |
+|---|---|---|
+| Hosting (A1) | A container was live on Render's free tier 38 s after the service was created. | Render free tier, one instance, Docker. |
+| Refusals (A3) | A good next step in 24 of 24 situations with structured refusals, 8 of 24 with bare errors. Small sample, questionnaire, scored by the agent. | The flat refusal body with `kind`, `numbers` and `next_steps`. A3 stays "supported, not confirmed". |
+| Waiting (A4) | 4 of 4 model subagents waited the quoted time; 2 of 4 came back about 6 s late and missed a 5 s window. | `promise_window_s` raised from 5 s to 15 s. |
+| Wait endpoint (A4) | With an endpoint that holds the request until the slot opens, 4 of 4 were admitted on the first return. | Validated and deferred: see Later. |
+| Ramp on `FakeClock` | 60 s of 3x load took 11.2 s with one asyncio task per client, 0.03 s on a plain event loop. | Scenarios run on a heap-based event loop, never on `FakeClock`. |
 
 ## How it works
 
@@ -80,7 +93,7 @@ calls run on the simulated backend and are settled before the response returns:
    slot in the promise lane, and the response is a refusal with a promise.
 3. Run and settle: the backend reports what the call consumed. That amount moves from `held` to
    `spent`; the rest of the hold is refunded to the budget.
-4. Guesstimate too low **[decided]**: a call that reaches its hold before finishing is cancelled
+4. Guesstimate too low **[decided]**: a call that reaches its hold before finishing is stopped
    (A7), charged its hold, and answered with `estimate_exceeded`. A wrong guesstimate therefore
    costs that one call; it cannot push the task over budget or take capacity promised to others.
 
@@ -121,7 +134,10 @@ was refused. `retry_after_kind` says what the `retry_after_s` next to it is wort
 | `estimate_exceeded`: the call was stopped at its estimate | `hint` |
 | `budget_exhausted`: the task's budget cannot cover this cost | `none` |
 | `cost_too_large`: larger than any single call may be | `none` |
-| `task_closed`: the task was cancelled | `none` |
+| `too_many_agents`: the task has its maximum number of agents and this one is new | `none` |
+| `too_many_in_flight`: the service is running its maximum number of backend calls | `hint` |
+
+`task_closed` was designed and not built: there is no endpoint that closes a task.
 
 **Promises.** A promise holds both capacity and budget. It is keyed by `(task_id, agent_id)`, so
 a client that just waits and resends the same request redeems it; no token needs to be echoed.
@@ -140,16 +156,15 @@ learns it on its next contact, early or on time, and `kind` is:
 - `capacity_reduced`: the limit was cut further than the headroom covers. Promises are replayed
   oldest first against the new limit. One that is still ready on time is untouched. One that is
   not keeps its place in line and gets a later time, which is again a `promise`. If the new time
-  would be past `max_wait_s`, the kind is `overloaded`, the retry is a `hint`, and
-  `lost_promise` is `revoked`.
+  would be past `max_wait_s`, the promise is withdrawn and its hold released; the caller's next
+  request is handled as a new one and its answer carries `lost_promise: revoked`.
 - `backend_unavailable`: traffic is blocked. Every outstanding promise is revoked and its budget
   hold released; the retry is a `hint` pointing at the next health check; `lost_promise` is
   `revoked`.
-- `task_closed`: the task was cancelled; nothing to retry; `lost_promise` is `revoked`.
 
-Every refusal counts how many times this caller has been rescheduled, and `next_steps` changes
-when the count grows (shrink the request, or report upward), so a flapping backend does not
-produce an endless polite loop.
+A `capacity_reduced` refusal counts how many times this caller's slot has been moved
+(`times_rescheduled` in `numbers`), and `next_steps` changes when the count passes one (shrink
+the request, or report upward), so a flapping backend does not produce an endless polite loop.
 
 **Refusal body** **[decided: flat]** (one schema for every kind):
 
@@ -185,10 +200,12 @@ Optional fields are omitted, not null. A promise is found by task and agent, so 
 `queued_units_ahead: 0` means nobody is ahead: the wait is only the time this call's own slot
 takes to build up, and the message says that instead of blaming earlier callers.
 
-HTTP status: 429 for `rate_limited`, `too_early`, `capacity_reduced`, `overloaded` (with a
-`Retry-After` header only when the retry is a `promise`); 503 `backend_unavailable`; 502
-`backend_failed`; 409 `budget_exhausted`, `estimate_exceeded`, `task_closed`; 413
-`cost_too_large`.
+HTTP status: 429 for `rate_limited`, `too_early`, `capacity_reduced`, `overloaded`,
+`too_many_in_flight` (with a `Retry-After` header only when the retry is a `promise`); 503
+`backend_unavailable`; 502 `backend_failed`; 409 `budget_exhausted`, `estimate_exceeded`,
+`too_many_agents`; 413 `cost_too_large`. Outside the refusal schema: 404 for an unknown task,
+503 when a task cannot be created because every task has budget reserved, 429 when two scenario
+runs are already under way.
 
 **`max_wait_s`** **[decided: 30 s]**. The longest wait a promise may quote. For N callers of
 cost c arriving at once, the last one is quoted `N * c / (0.7 * limit)`. The demo backend is
@@ -203,7 +220,8 @@ sized at 100 units/s with a typical call costing 1 unit, so for the 1000-agent h
 | After two cuts (about 44 %) | 44 | 32.5 s |
 
 30 s covers every state short of a double cut. (A 20 s cap would pass S2 only when the herd
-lands in the upper half of the loop's cycle.)
+lands in the upper half of the loop's cycle.) As shipped the limit starts at 80 units/s and
+`herd` runs from that start, so the last of 1000 agents is quoted 17.9 s.
 
 **Finding the limit** **[decided: no out-of-band capacity signal; minimal loop]**. The
 controller is never told the backend's capacity. Once per evaluation window (1 s) it looks at
@@ -219,22 +237,39 @@ Three additions to the owner's rule, each because the bare rule misbehaves witho
   without bound while the system is idle and the next burst overloads the backend.
 - After a cut, the next window is skipped. Calls admitted before the cut are still finishing
   and would trigger a second cut for the same cause.
-- A window with too few calls to estimate a p99 changes nothing.
+- A window with too few calls to estimate a p99 (fewer than 10) changes nothing.
 
-The limit has a floor (`min_limit`) and a starting value (`initial_limit`); both are visible
-parameters. Because the limit only grows under load, a controller that has been idle since
-start is still at `initial_limit`; the scenarios therefore warm up under steady traffic first.
+Two more, found in review **[decided 2026-12-14]**:
+
+- A failed call is not a latency sample. A backend that fails fast would otherwise look healthy
+  and push the limit up. Timeouts are the overload signal and do count.
+- In the live service the loop has no task of its own: a window is closed by the first call
+  that arrives after it has run its length.
+
+The limit has a floor (5 units/s) and a starting value (80 units/s) and no ceiling. Because it
+only grows under load, a controller that has been idle since start is still at 80; `overload`
+is measured after a 15 s warm-up.
 
 "Add 1" is in units/s, so cost units are kept coarse: 1 unit is a typical call. The default
 `target_p99_ms` is 10x the unloaded latency, which the backend model reaches at about 90 %
-utilization. The limit then cycles between about 63 % and 90 % of capacity, averaging about
-76 %, which is the margin over S3's 65 %.
+utilization. On paper the limit cycles between about 63 % and 90 % of capacity, averaging about
+76 %. Measured in `overload` over 60 seeds it moved between 56 and 88 units/s, and 68 to 75 %
+of capacity completed within 1 s, against S3's 65 %.
 
-**Outage** **[decided]**. If at least half the backend calls in the last 10 s failed or timed
-out (and there were enough calls to judge), the controller blocks all traffic: kind
-`backend_unavailable`. While blocked it lets one call through per check interval as the health
-check; the first one that succeeds reopens traffic, and one that fails gets
-`backend_unavailable` like everyone else. The limit keeps its value across the outage.
+**Outage** **[decided]**. If at least half the backend calls in the last 10 s failed (and
+there were at least 10 calls to judge), the controller blocks all traffic: kind
+`backend_unavailable`, with every promise revoked. While blocked it lets one real call through
+every 2 s as the health check; the first one that succeeds reopens traffic, and one that fails
+gets `backend_unavailable` like everyone else. The limit keeps its value across the outage.
+Details fixed while building and in review **[decided 2026-12-14]**:
+
+- Timeouts do not count as failures. They are overload and belong to the feedback loop, so an
+  outage that shows only as timeouts is not detected by the block. A health check that times
+  out does not reopen traffic either.
+- The call whose failure trips the block is itself answered `backend_unavailable`.
+- A health check whose client goes away, or that is refused before reaching the backend, hands
+  its turn to the next caller. A call for an unknown task never uses one up.
+- A failed health check is a real call: its hold is refunded in full.
 
 **Time.** The core is synchronous and takes `now` as an argument; it never reads a clock and
 starts no tasks. The live service passes `clock.monotonic()`; expiry, the feedback loop and the
@@ -263,134 +298,87 @@ engine schedules it as an event.
 
 **Scenarios** (simulated time, from a seed), one per criterion:
 
-- `fanout` (S1): 50 subagents against one 1000-unit budget at the same instant.
-- `herd` (S2): after a warm-up under steady traffic, 1000 agents at the same instant; they wait
-  as told. Run again against a baseline
-  limiter (plain token bucket, bare 429 with a `Retry-After` hint) for comparison.
+- `fanout` (S1): 50 subagents against one 1000-unit budget at the same instant, with an
+  estimate error of 0.3.
+- `herd` (S2): 1000 agents at the same instant, at the starting limit; they wait as told, up to
+  0.5 s late. Run again against a baseline limiter (plain token bucket, bare 429 with a
+  `Retry-After` hint) for comparison. `cost` is limited to 1 to 2 **[decided]**.
 - `overload` (S3): arrivals climb over 10 s to 3x backend capacity and hold; clients wait as
   told **[decided]**; measured from 15 s. `blind_pct` is a knob that makes a share of clients
   ignore refusals. Run again with nothing in front of the backend for comparison.
 - `brownout` (S4a): arrivals hold at 1.5x capacity; at 15 s the backend drops to 40 units/s.
   A moved slot is requoted at the full new limit, so it has no headroom against a further cut.
-- `outage` (S4b): the backend fails, then recovers.
+  Reports how long timeouts take to stop and the work completed afterwards.
+- `outage` (S4b): arrivals hold at 1.5x capacity, so a queue of promises is waiting; at 15 s
+  the backend fails every call for 10 s, then recovers.
 
 Each run returns a timeline, summary numbers, and the criteria and invariant checks with pass
-or fail.
+or fail. "Completed" work counts only calls that finished within 1 s: a call that failed, timed
+out or was stopped at its estimate is not counted. A run is cut off at 60,000 events and says
+so.
 
-**Public exposure** **[decided: open, no auth]**. State is bounded: caps on tasks, promises,
-agents per scenario and simulated duration; idle tasks are evicted. Any visitor can change the
-simulated backend's parameters or reset the demo.
+**Public exposure** **[decided: open, no auth]**. State is bounded (I8) **[decided]**:
+
+- 1000 tasks; creating one more evicts the oldest task with nothing reserved, and is refused
+  with a 503 if every task has.
+- 1000 agents per task; only an agent new to the task is refused (`too_many_agents`).
+- 500 backend calls in flight, counted without blocking and refused at once
+  (`too_many_in_flight`) before anything is reserved. A caller returning on a promise is
+  refused too, with a hint; its promise is untouched. This is the one case where I3 gives way,
+  and the cap sits far above what the rate limit admits.
+- 10,000 lost-promise notes, oldest evicted on insert, each kept for 5 minutes.
+- 2 scenario runs at once; scenario sizes are capped and a run stops at 60,000 events.
+
+Scenarios model each client as an agent, so they run with their own agent cap (100,000), above
+the event cap. No visitor can change the live backend's parameters: live controls were not
+built.
+
+**The dashboard** shows scenarios only: tabs per scenario, key numbers, the criteria table,
+per-second charts, and the refusals the agents received. Trying the live service from the page
+is out of scope **[decided 2026-12-14]**; the live API is reachable from `/docs`.
 
 ## System invariants
 
 | | Invariant | Test |
 |---|---|---|
-| I1 | For every task at every instant, `spent + held <= budget`. | Seeded random interleavings of calls, settles and expiries from many agents; concurrent requests through the ASGI app with calls held in flight (a check-then-act implementation fails it). |
-| I2 | Conservation: a call is charged at most its hold, and each hold is released exactly once (settle, refund, expiry, revocation or cancellation), so `held` returns to 0 when nothing is in flight or promised. | Ledger sum checked after every step of the interleaving test; fault injection: backend hang, timeout, client disconnect. |
-| I3 | A request that redeems a live promise inside its window is admitted. | Unit tests; scenario checker with adversarial competing traffic. |
-| I4 | A client whose promise was moved, dropped or expired is told so on its next contact, through `kind` (`capacity_reduced`) or `lost_promise`; promises change only for `capacity_reduced`, `backend_unavailable`, `task_closed` or expiry. | Unit tests per reason; scenario checker counts silent refusals, must be 0. |
-| I5 | Only `retry_after_kind: promise` is backed by a reservation, and it always is; a single cut of the limit breaks no existing promise; with promises redeemed on time, admissions in any interval T are at most `burst + limit * T`. | Unit tests; property test over random limits, arrivals and promise queues. |
-| I6 | Every refusal has `kind`, `message`, `numbers`, `retry_after_kind`, `next_steps`; `retry_after_s` is null exactly when `retry_after_kind` is `none`, and `retry_before_s` is present exactly when it is `promise`. | Schema test over every refusal produced in unit tests and scenarios. |
+| I1 | For every task at every instant, `spent + held <= budget`. | Seeded random interleavings of reserves and settles from many agents; concurrent requests through the ASGI app with calls held in flight (a check-then-act implementation fails it). |
+| I2 | Conservation: a call is charged at most its hold, and each hold is released exactly once (settle, refund, expiry, revocation or cancellation), so `held` returns to 0 when nothing is in flight or promised. | Ledger sum checked after every step of the interleaving test; fault injection: backend hang, timeout, failure, and cancellation of the task running the call. |
+| I3 | A request that redeems a live promise inside its window is admitted, unless the in-flight cap is reached (then it is refused with a hint and keeps its promise). | Unit tests; the scenario checker in `herd` and `overload`; a test that a gate which breaks promises makes the checker fail. |
+| I4 | A client whose promise was moved, dropped or expired is told so on its next contact, through `kind` (`capacity_reduced`) or `lost_promise`; promises change only for `capacity_reduced`, `backend_unavailable`, forfeit or expiry. | Unit tests per reason; scenario checker counts silent refusals, must be 0. |
+| I5 | Only `retry_after_kind: promise` is backed by a reservation, and it always is; a single cut of the limit breaks no existing promise; with promises redeemed on time, admissions in any interval T are at most `burst + limit * T`. | Unit tests in the gate; `herd` checks utilization over 200 seeds. The planned property test was not written. |
+| I6 | Every refusal has `kind`, `message`, `numbers`, `retry_after_kind`, `next_steps`; `retry_after_s` is null exactly when `retry_after_kind` is `none`, and `retry_before_s` is present exactly when it is `promise`. | Enforced when a refusal is constructed, so one that breaks the rule cannot exist; the HTTP response model checks the shape. |
 | I7 | A scenario is a pure function of (name, seed, parameters). | Run twice, compare; lint already bans wall-clock reads. |
 | I8 | State is bounded: exceeding a cap is an explicit refusal, never unbounded growth. | Unit tests at each cap. |
 
 ## Vertical slices
 
-### Slice 1: a thin admission decision on the public host (tests A1)
+Moved to `HANDOFF.md`, "What was built", with what each slice shipped and how it was checked.
 
-- Scope: `POST /v1/tasks`, `GET /v1/tasks/{id}`, `POST /v1/tasks/{id}/calls` with the strict
-  budget rule only (instant backend, no capacity limit yet), the refusal schema with
-  `budget_exhausted`, `/docs`, `/healthz`, Dockerfile, Render deploy.
-- Acceptance: the public URL serves `/docs` and refuses an over-budget call with a valid
-  refusal, inside 90 minutes of starting slice 1; 50 concurrent subagents cannot pass the budget.
-- Tests: ledger unit tests; I1 and I2 interleaving test; schema test (I6).
+## Architectural decisions
 
-### Slice 2: promises
+The decisions that shape the system, each explained where it is marked **[decided]** above.
+Decisions about how the prototype was built (slice order, test tiers, deploys, scope cuts) are
+in `HANDOFF.md`.
 
-- Scope: the two capacity lanes at a fixed limit, promises (issue, redeem, early, late, forfeit),
-  `retry_after_kind`, `overloaded`, `cost_too_large`.
-- Acceptance: a client that waits `retry_after_s` and resends is admitted while other traffic
-  keeps arriving.
-- Tests: unit tests per kind; I3 through the ASGI app with `FakeClock`; I5 property test.
-
-### Slice 3: simulated backend and scenarios (S1, S2)
-
-- Scope: the backend model, cancel at the hold, discrete-event engine, checker, `fanout` and
-  `herd` with the baseline limiter, `POST /v1/scenarios/{name}/run {seed, params}`.
-- Acceptance: S1 and S2 pass over 200 seeds at a fixed limit; same seed, identical output.
-- Tests: determinism (I7); fault injection for hang, timeout, disconnect and backend error;
-  one test that a deliberately broken core makes the checker fail.
-
-Order **[decided 2026-12-14]**: 5A, 4A, 4B, 4D, 4C, 5B (caps before outage: the service is public and unbounded until they exist). Slices 4 and 5 are each
-split so that something a reviewer can open exists early and the outage work comes last.
-
-### Slice 5A: thin dashboard
-
-- Scope: one static page at `/`, no build step: a scenario runner with the criteria table, the
-  comparison with the plain limiter, per-second charts and sample refusals. The try-it panel
-  for the live service was built, then removed **[decided 2026-12-14: out of scope]**: next to
-  the scenarios it confused more than it showed. The live API is still reachable from `/docs`.
-- Acceptance: a reviewer can see S1, S2 and S5 demonstrated without leaving the browser.
-- Tests: the page responds; manual browser check of the deployed URL.
-
-### Slice 4A: feedback loop and overload (S3)
-
-- Scope: the feedback loop, a limit the gate can change, the `overload` scenario, and the main
-  degradation chart on the dashboard. No rescheduling yet: until 4B, promises made before a
-  second cut keep their times.
-- Acceptance: S3 passes over 200 seeds; S2 still passes with the loop running.
-- Tests: loop unit tests; the limit change in the gate and in the live service.
-
-### Slice 4B: brownout (S4a)
-
-- Scope: rescheduling on a cut (`capacity_reduced`) and the `brownout` scenario.
-- Acceptance: S4 (a) passes over 200 seeds.
-- Tests: rescheduling unit tests; I4 tests.
-
-### Scenario review **[decided 2026-12-14]**
-
-- Brownout reports recovery: the seconds until timeouts stop after the drop, the work completed
-  from then on, and any timeouts later. These are reported numbers, not a criterion.
-- Outage runs at 1.5x capacity so a queue of promises is waiting when traffic is blocked.
-- Overload keeps the full `blind_pct` slider; its description says why 65 % is the target and
-  that repeat no-shows would be downgraded to a hint (not built).
-- Herd `cost` is limited to 1 to 2.
-
-### Slice 4C: outage (S4b)
-
-- Scope: the outage block and health check, and the `outage` scenario. Built as decided, with
-  these details: a window needs at least 10 calls to be judged; the health check is one real
-  call every 2 s; only failed calls count, not timeouts, which are overload and belong to the
-  feedback loop (so an outage that shows only as timeouts is not detected by the block); the
-  call whose failure trips the block is itself answered `backend_unavailable`; a health check
-  whose client disconnects hands its turn to the next caller.
-- Acceptance: S4 (b) passes over 200 seeds.
-- Tests: outage open and reopen.
-
-### Slice 4D: caps (I8)
-
-- Scope **[decided 2026-12-14]**: 1000 tasks, and creating one more evicts the oldest task
-  that has nothing reserved (503 if every task has); 1000 agents per task, refusing only
-  agents new to the task (`too_many_agents`, 409); lost-promise notes capped, oldest evicted on
-  insert; 500 backend calls in flight, counted without blocking and refused at once
-  (`too_many_in_flight`, 429, a hint); 2 scenario runs at once (429). Scenarios model each
-  client as an agent, so they run with their own agent cap above the event cap.
-- When the in-flight cap trips, a caller returning on a promise is refused too, with a hint;
-  its promise is untouched and stays redeemable inside its window. This is the one case where
-  I3 gives way, and the cap is sized as a backstop far above what the rate limit admits.
-- Not built: `DELETE /v1/tasks/{id}`.
-- Tests: I8 tests at each cap.
-
-### Slice 5B: live controls — out of scope **[decided 2026-12-14]**
-
-Not built. Trying the live service from the dashboard is out of scope for the prototype: the
-dashboard shows scenarios only, and S1 to S4 are demonstrated there in simulated time. What
-follows is the scope as it was planned.
-
-- Scope: `GET/PUT /v1/backend` and, on the dashboard, live state (limit, bucket level,
-  promises, task ledgers per agent) and backend controls. Final deploy.
-- Acceptance: a reviewer can see S1 to S5 demonstrated without leaving the browser.
-- Tests: the state endpoint responds; manual browser check of the deployed URL.
+| Decision | Chosen | Instead of |
+|---|---|---|
+| Budget rule | Strict: `spent + held + cost <= budget`; the hold is a hard cap | Letting the last call straddle the budget |
+| Estimate too low | Stop the call at its hold, charge the hold | Topping up a running call |
+| Capacity | Two lanes: promises at 0.7 x the limit, the rest to a small immediate bucket | One bucket that can go negative (admitted up to 1.7 x the limit) |
+| Promise identity | Keyed by `(task_id, agent_id)`; resend the same request | A token the client must echo |
+| Promise window | 15 s after the slot opens | 5 s (half the spike's agents missed it) |
+| Longest promised wait | 30 s; beyond it `overloaded` with a hint | 20 s (fails S2 in half the loop's cycle) |
+| Refusal body | Flat, one schema; `kind` and `retry_after_kind` separate; optional fields omitted | Nested per-kind bodies |
+| A broken promise | Moved with a new time and a reason, or withdrawn with `lost_promise` | Silent refusal |
+| Finding the limit | Feedback on the latency of our own calls only | An out-of-band capacity signal |
+| Loop samples | Timeouts count, failed calls do not | Every finished call |
+| Outage | Block at half the calls failing over 10 s; one real call every 2 s as the check | A separate health endpoint |
+| Timeouts and the outage block | Never count towards blocking, never reopen | Treating a timeout as a failure |
+| Caps | Evict the oldest idle task; refuse only new agents; fail fast on in-flight | Blocking queues or refusing known agents |
+| Time | Core is synchronous and takes `now`; live service injects `Clock` | Reading a clock in the core |
+| Scenarios | The real core on a heap-based event loop, seeded | `FakeClock` with a task per client |
+| Exposure | Public, no accounts, state in memory in one process | Auth, tenants, durable storage |
+| No-show promises | Slot is not reclaimed; S3 claimed for clients that wait | Returning expired slots to the immediate lane (changes I5) |
 
 ## Later
 
@@ -418,12 +406,19 @@ follows is the scope as it was planned.
 - A real MCP server in front of a real database: when A2 and A6 are tested for real.
 - An LLM eval of model behavior on refusals (A3, A4), with a real tool loop and independent
   trials: the owner will schedule it; the spike only supports A3.
+- Live backend controls (`GET/PUT /v1/backend`) and live state on the dashboard: out of scope
+  for the prototype **[decided 2026-12-14]**; comes back if reviewers need to see the outage
+  block or the loop act on the live service rather than in a scenario.
+- Closing or deleting a task (`task_closed`, `DELETE /v1/tasks/{id}`): when a parent agent needs
+  to cancel a fan-out.
+- Cancelling the call when its HTTP client disconnects (A7): before real traffic.
+- A ceiling on the limit, and a per-instance bound on total agents: before real traffic.
 
-## Open questions / risks
+## Tradeoffs & known limits
 
 - **S3 margin.** The loop's average is about 76 % of capacity on paper against a bar of 65 %.
-  Skipped windows after a cut and noise in p99 eat into that; the `overload` scenario gives the
-  real number.
+  Measured over 60 seeds, 68 to 75 % completed within 1 s, with peak backend utilization of 90
+  to 96 % and no timeouts. It holds, but not by much.
 - **S2 (b) against the loop.** Quoting promises at 0.7 x the limit **[decided]** protects them
   from one cut, at the price of quoting waits about 40 % longer than needed. Two cuts close
   together, which is what a real brownout looks like, still move promises, with a reason.
@@ -431,8 +426,17 @@ follows is the scope as it was planned.
   happen to arrive when a token is free, ahead of callers already waiting on a promise. Giving
   that share to the queue instead would cap throughput at 0.7 x the limit, about 53 % of
   capacity, and fail S3.
-- **Cold start.** A herd that arrives before the loop has warmed up is quoted against
-  `initial_limit` and may not fit inside `max_wait_s`. S2 is measured after warm-up.
+- **Cold start.** A herd is quoted against the limit in force when it arrives. `herd` runs at
+  the starting limit of 80, where 1000 agents fit inside `max_wait_s`; at 2000 agents with cost
+  2 they do not, and that run is cut off at the event cap.
+- **Detecting an outage takes about 5 s.** Half of a 10 s window has to fail first. In `outage`
+  about 340 calls fail before the block, none charged. A shorter window blocks sooner and trips
+  more easily.
+- **Brownout recovery.** After capacity falls from 100 to 40, timeouts stop 8 to 9 s later and
+  57 to 69 % of the reduced capacity completes from then on (40 seeds); the limit then moves in
+  a sawtooth between about 17 and 36 units/s. A few timeouts can recur as it probes upward.
+- **Fast failures.** Failed calls are refunded and are not loop samples, so a backend that
+  fails fast neither costs budget nor raises the limit; it also does not lower it.
 - **Late redemptions.** Promises redeemed late in their window arrive on top of the current
   slots, so the backend can briefly see more than the limit. The 15 s window makes this larger
   than at 5 s, and a no-show holds its budget 10 s longer; `herd` and `overload` measure it.
@@ -449,9 +453,13 @@ follows is the scope as it was planned.
   than the 5 s window because their own tooling added delay, lost the promise and queued
   again. The window is now 15 s, which would have covered every miss in that spike (the
   latest was about 6 s late). The wait tool, which removes the problem, is deferred.
-- **Scope against the 5-hour box** **[decided]**. Five slices, the last two heavy. The main
-  degradation and overload chart is never cut. If time runs short, cut in this order: outage
-  (the block, the health check and its scenario), live backend controls, baseline limiter.
-- A1 to A5 are untested; A3 cannot be settled inside this prototype.
-- A public service without accounts can be reset or reconfigured by any visitor.
+- **The in-flight cap overrides a promise.** See Public exposure: a promise return is refused
+  with a hint while 500 calls are running.
+- **Memory in the worst case.** 1000 tasks each with 1000 agents is a million agent ids, on
+  the order of 100 MB (estimated, not measured). The limit has no ceiling.
+- **A2, A3 and A6 cannot be settled inside this prototype.** The backend is a model, no model
+  ran in a real tool loop, and `cost` was never derived from a real query plan.
+- A public service without accounts: anyone can create tasks and run scenarios, within the caps.
 - Render's free tier sleeps when idle; a reviewer's first request is slow and state is reset.
+- Gaps in the implementation rather than the design (client disconnects, overlapping health
+  checks, the cost of a deep cut) are listed in `HANDOFF.md`.

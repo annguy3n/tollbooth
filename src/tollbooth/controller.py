@@ -39,7 +39,7 @@ class Controller:
         self._admitted_units += cost
 
     def completed(self, latency_s: Seconds) -> None:
-        """One backend call finished (or failed, or timed out) after `latency_s`."""
+        """One backend call answered or timed out after `latency_s`. Failed calls are left out."""
         self._latencies.append(latency_s)
 
     def advance(self, now: Seconds) -> float:

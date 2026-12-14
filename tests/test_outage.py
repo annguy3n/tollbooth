@@ -250,3 +250,20 @@ async def test_a_call_for_an_unknown_task_does_not_use_up_the_health_check() -> 
         await admission.call("t_nope", "x", 1)  # arrives exactly when the check is due
 
     assert isinstance(await admission.call(task, "x", 1), Admitted)  # the check still happens
+
+
+async def test_failed_calls_are_not_latency_samples_for_the_feedback_loop() -> None:
+    """A backend that fails fast must not look healthy and push the limit up."""
+    clock, ledger = FakeClock(), Ledger()
+    limits = Limits(limit_units_per_s=20.0, burst_units=1e6)
+    never_block = OutageParams(min_calls=10**6)
+    admission = Admission(ledger, _Switchable(), clock, limits=limits, outage=never_block)
+    task = ledger.create(10**6).task_id
+
+    for _ in range(5):  # five windows, each with 15 fast failures and well over half the limit
+        for i in range(15):
+            await admission.call(task, f"a{i}", 1)
+        await clock.advance(1.0)
+    await admission.call(task, "a0", 1)
+
+    assert admission.limit == 20.0

@@ -103,7 +103,10 @@ class Admission:
             if probing and not answered:  # cancelled mid-check: the next caller checks instead
                 self._breaker.probe_unused()
         done = self._clock.monotonic()
-        self._loop.completed(done - now)  # not reached on cancellation
+        if failure is None or timed_out:
+            # A failed call says nothing about load: a backend that fails fast must not look
+            # healthy. Timeouts are the overload signal and do count. Not reached on cancellation.
+            self._loop.completed(done - now)
         change = self._breaker.record(done, ok=failure is None, probe=probing, timed_out=timed_out)
         if change == "blocked":
             self._gate.revoke_all(done)
