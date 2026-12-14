@@ -1,5 +1,6 @@
 """HTTP surface: the trust boundary. Everything from outside is validated here."""
 
+import math
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Path, Request
@@ -9,13 +10,21 @@ from pydantic import BaseModel, Field
 from tollbooth.backend import Backend, InstantBackend
 from tollbooth.clock import Clock, SystemClock
 from tollbooth.errors import TaskNotFound
+from tollbooth.gate import Limits
 from tollbooth.ledger import Ledger, TaskSnapshot
 from tollbooth.refusals import Kind, Refusal, RetryKind
 from tollbooth.service import Admission
 
 MAX_UNITS = 1_000_000
 
-_STATUS: dict[Kind, int] = {Kind.BUDGET_EXHAUSTED: 409, Kind.BACKEND_FAILED: 502}
+_STATUS: dict[Kind, int] = {
+    Kind.RATE_LIMITED: 429,
+    Kind.TOO_EARLY: 429,
+    Kind.OVERLOADED: 429,
+    Kind.BUDGET_EXHAUSTED: 409,
+    Kind.COST_TOO_LARGE: 413,
+    Kind.BACKEND_FAILED: 502,
+}
 
 DESCRIPTION = """
 Admission control that agents can reason about.
@@ -23,6 +32,9 @@ Admission control that agents can reason about.
 * **Task-scoped budgets.** Create a task with a budget; every subagent calls under the same
   `task_id` and spends from the same ledger. A call is admitted only if
   `spent + held + cost <= budget`.
+* **Promises.** When capacity is short the refusal has `retry_after_kind: promise`: a slot and
+  the budget are reserved for you. Wait `retry_after_s`, resend the same request with the same
+  `agent_id`, and it is admitted, whatever other traffic did in the meantime.
 * **Refusals a model can act on.** Every refusal says why (`kind`), gives the numbers behind
   the decision, says what its `retry_after_s` is worth (`retry_after_kind`: `promise`, `hint`
   or `none`), and lists next steps.
@@ -66,6 +78,18 @@ class NextStepOut(BaseModel):
     after_s: float | None = None
 
 
+class PromiseOut(BaseModel):
+    id: str
+    expires_in_s: float = Field(description="Come back before this many seconds have passed.")
+    cost: int = Field(description="The promise covers a call of up to this cost.")
+
+
+class PreviousPromiseOut(BaseModel):
+    id: str
+    outcome: str = Field(description="`expired` or `forfeited`.")
+    late_by_s: float | None = None
+
+
 class RefusalOut(BaseModel):
     admitted: Literal[False] = False
     kind: Kind = Field(description="Why the call was refused.")
@@ -76,6 +100,12 @@ class RefusalOut(BaseModel):
         description="`promise`: reserved for you. `hint`: an estimate. `none`: do not wait."
     )
     next_steps: list[NextStepOut] = Field(min_length=1)
+    promise: PromiseOut | None = Field(
+        default=None, description="Present exactly when `retry_after_kind` is `promise`."
+    )
+    previous_promise: PreviousPromiseOut | None = Field(
+        default=None, description="A promise you held and lost, reported once."
+    )
 
 
 class NotFoundOut(BaseModel):
@@ -108,13 +138,34 @@ def _refusal_response(refusal: Refusal) -> JSONResponse:
             for s in refusal.next_steps
         ],
     )
-    return JSONResponse(body.model_dump(mode="json"), status_code=_STATUS[refusal.kind])
+    headers = {}
+    if refusal.promise is not None and refusal.retry_after_s is not None:
+        body.promise = PromiseOut(
+            id=refusal.promise.id,
+            expires_in_s=refusal.promise.expires_in_s,
+            cost=refusal.promise.cost,
+        )
+        # Whole seconds, rounded up: still inside the promise window.
+        headers["Retry-After"] = str(math.ceil(refusal.retry_after_s - 1e-9))
+    if refusal.previous_promise is not None:
+        body.previous_promise = PreviousPromiseOut(
+            id=refusal.previous_promise.id,
+            outcome=refusal.previous_promise.outcome,
+            late_by_s=refusal.previous_promise.late_by_s,
+        )
+    return JSONResponse(
+        body.model_dump(mode="json"), status_code=_STATUS[refusal.kind], headers=headers
+    )
 
 
-def create_app(*, clock: Clock | None = None, backend: Backend | None = None) -> FastAPI:
+def create_app(
+    *, clock: Clock | None = None, backend: Backend | None = None, limits: Limits | None = None
+) -> FastAPI:
     """Build the service. All state lives in this app instance; nothing is global."""
     ledger = Ledger()
-    admission = Admission(ledger, backend or InstantBackend(), clock or SystemClock())
+    admission = Admission(
+        ledger, backend or InstantBackend(), clock or SystemClock(), limits=limits
+    )
     app = FastAPI(title="Tollbooth", version="0.1.0", description=DESCRIPTION)
     not_found: dict[int | str, dict[str, object]] = {
         404: {"model": NotFoundOut, "description": "No task with this id."}
@@ -140,7 +191,7 @@ def create_app(*, clock: Clock | None = None, backend: Backend | None = None) ->
         "/v1/tasks/{task_id}", tags=["tasks"], summary="Read a task's ledger", responses=not_found
     )
     async def read_task(task_id: TaskId) -> TaskOut:
-        return _task_out(ledger.snapshot(task_id))
+        return _task_out(admission.task(task_id))
 
     @app.post(
         "/v1/tasks/{task_id}/calls",
@@ -150,6 +201,12 @@ def create_app(*, clock: Clock | None = None, backend: Backend | None = None) ->
         responses={
             **not_found,
             409: {"model": RefusalOut, "description": "Refused: `budget_exhausted`."},
+            413: {"model": RefusalOut, "description": "Refused: `cost_too_large`."},
+            429: {
+                "model": RefusalOut,
+                "description": "Refused: `rate_limited`, `too_early` or `overloaded`. "
+                "A `Retry-After` header is sent only when the retry is a promise.",
+            },
             502: {"model": RefusalOut, "description": "Admitted, but the backend failed."},
         },
     )

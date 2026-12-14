@@ -3,9 +3,12 @@ import asyncio
 from fake_clock import FakeClock
 
 from tollbooth.errors import TransportError
+from tollbooth.gate import Limits
 from tollbooth.ledger import Ledger
 from tollbooth.refusals import Kind, Refusal, RetryKind
 from tollbooth.service import Admission, Admitted, CallResult
+
+AMPLE = Limits(limit_units_per_s=1e6, burst_units=1e6)  # capacity never binds
 
 
 class GatedBackend:
@@ -35,7 +38,7 @@ class FailingBackend:
 async def test_50_concurrent_subagents_cannot_pass_the_budget() -> None:
     """I1 with calls held in flight: all 50 decide before any call settles."""
     clock, ledger, backend = FakeClock(), Ledger(), GatedBackend()
-    admission = Admission(ledger, backend, clock)
+    admission = Admission(ledger, backend, clock, limits=AMPLE)
     task_id = ledger.create(budget=1000).task_id
 
     async with asyncio.TaskGroup() as tg:
@@ -57,7 +60,7 @@ async def test_50_concurrent_subagents_cannot_pass_the_budget() -> None:
 
 async def test_budget_refusal_says_when_the_budget_is_empty() -> None:
     ledger = Ledger()
-    admission = Admission(ledger, GatedBackend(), FakeClock())
+    admission = Admission(ledger, GatedBackend(), FakeClock(), limits=AMPLE)
     task_id = ledger.create(budget=10).task_id
     hold = ledger.reserve(task_id, "a1", 10)
     assert not isinstance(hold, Refusal)
@@ -74,7 +77,7 @@ async def test_budget_refusal_says_when_the_budget_is_empty() -> None:
 
 async def test_budget_refusal_offers_a_smaller_query_when_some_budget_remains() -> None:
     ledger = Ledger()
-    admission = Admission(ledger, GatedBackend(), FakeClock())
+    admission = Admission(ledger, GatedBackend(), FakeClock(), limits=AMPLE)
     task_id = ledger.create(budget=3).task_id
 
     refusal = await admission.call(task_id, "a1", 5)
@@ -87,7 +90,7 @@ async def test_budget_refusal_offers_a_smaller_query_when_some_budget_remains() 
 
 async def test_hung_backend_times_out_and_releases_the_hold() -> None:
     clock, ledger = FakeClock(), Ledger()
-    admission = Admission(ledger, HangingBackend(), clock, call_timeout_s=5.0)
+    admission = Admission(ledger, HangingBackend(), clock, limits=AMPLE, call_timeout_s=5.0)
     task_id = ledger.create(budget=100).task_id
 
     async with asyncio.TaskGroup() as tg:
@@ -106,7 +109,7 @@ async def test_hung_backend_times_out_and_releases_the_hold() -> None:
 
 async def test_backend_error_refunds_the_hold() -> None:
     ledger = Ledger()
-    admission = Admission(ledger, FailingBackend(), FakeClock())
+    admission = Admission(ledger, FailingBackend(), FakeClock(), limits=AMPLE)
     task_id = ledger.create(budget=100).task_id
 
     refusal = await admission.call(task_id, "a1", 30)
@@ -121,7 +124,7 @@ async def test_backend_error_refunds_the_hold() -> None:
 async def test_cancelled_call_releases_the_hold() -> None:
     """A client that disconnects mid-call must not leave budget reserved."""
     clock, ledger, backend = FakeClock(), Ledger(), GatedBackend()
-    admission = Admission(ledger, backend, clock)
+    admission = Admission(ledger, backend, clock, limits=AMPLE)
     task_id = ledger.create(budget=100).task_id
 
     call = asyncio.ensure_future(admission.call(task_id, "a1", 30))

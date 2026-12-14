@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 
 import httpx
@@ -6,12 +7,15 @@ from fake_clock import FakeClock
 
 from tollbooth.api import RefusalOut, create_app
 from tollbooth.errors import TransportError
+from tollbooth.gate import Limits
 from tollbooth.refusals import RetryKind
+
+AMPLE = Limits(limit_units_per_s=1e6, burst_units=1e6)  # capacity never binds
 
 
 @pytest.fixture
 async def client() -> AsyncIterator[httpx.AsyncClient]:
-    transport = httpx.ASGITransport(app=create_app(clock=FakeClock()))
+    transport = httpx.ASGITransport(app=create_app(clock=FakeClock(), limits=AMPLE))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
 
@@ -115,7 +119,7 @@ class _FailingBackend:
 
 
 async def test_backend_failure_is_a_502_refusal_and_charges_nothing() -> None:
-    app = create_app(clock=FakeClock(), backend=_FailingBackend())
+    app = create_app(clock=FakeClock(), backend=_FailingBackend(), limits=AMPLE)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -131,3 +135,98 @@ async def test_backend_failure_is_a_502_refusal_and_charges_nothing() -> None:
         assert refusal.retry_after_s is not None
         task = (await client.get(f"/v1/tasks/{task_id}")).json()
         assert (task["spent"], task["held"]) == (0, 0)
+
+
+async def test_waiting_the_retry_after_gets_admitted_over_http() -> None:
+    """I3 through the ASGI app: wait as told, resend the same request, get in."""
+    clock = FakeClock()
+    limits = Limits(limit_units_per_s=10.0, burst_units=2.0)
+    app = create_app(clock=clock, limits=limits)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task_id = await _new_task(client, 1000)
+        url = f"/v1/tasks/{task_id}/calls"
+        assert (await client.post(url, json={"agent_id": "a", "cost": 2})).status_code == 200
+
+        refused = await client.post(url, json={"agent_id": "b", "cost": 7})
+
+        assert refused.status_code == 429
+        refusal = RefusalOut.model_validate(refused.json())
+        assert (refusal.kind, refusal.retry_after_kind) == ("rate_limited", RetryKind.PROMISE)
+        assert refusal.retry_after_s == pytest.approx(1.0)
+        assert refused.headers["retry-after"] == "1"
+        assert refusal.promise is not None
+
+        for i in range(10):  # other traffic keeps arriving while b waits
+            await client.post(url, json={"agent_id": f"crowd{i}", "cost": 3})
+        early = await client.post(url, json={"agent_id": "b", "cost": 7})
+        assert (early.status_code, early.json()["kind"]) == (429, "too_early")
+        assert refusal.retry_after_s is not None
+        await clock.advance(refusal.retry_after_s)
+
+        admitted = await client.post(url, json={"agent_id": "b", "cost": 7})
+
+        assert admitted.status_code == 200
+        assert admitted.json()["consumed"] == 7
+
+
+async def test_a_simultaneous_herd_gets_burst_now_and_distinct_slots_after() -> None:
+    """Real asyncio interleaving in the FastAPI layer: 20 requests at the same instant."""
+    limits = Limits(limit_units_per_s=10.0, burst_units=2.0)
+    app = create_app(clock=FakeClock(), limits=limits)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task_id = await _new_task(client, 1000)
+        url = f"/v1/tasks/{task_id}/calls"
+
+        async with asyncio.TaskGroup() as tg:
+            calls = [
+                tg.create_task(client.post(url, json={"agent_id": f"a{i}", "cost": 1}))
+                for i in range(20)
+            ]
+
+        responses = [c.result() for c in calls]
+        waits = sorted(r.json()["retry_after_s"] for r in responses if r.status_code == 429)
+        assert sum(r.status_code == 200 for r in responses) == 2  # the burst
+        assert len(waits) == 18
+        assert waits == pytest.approx([(i + 1) / 7 for i in range(18)], abs=2e-3)
+        task = (await client.get(f"/v1/tasks/{task_id}")).json()
+        assert (task["spent"], task["held"]) == (2, 18)
+
+
+async def test_overloaded_and_too_large_have_their_own_status() -> None:
+    limits = Limits(limit_units_per_s=10.0, burst_units=2.0, max_wait_s=3.0)
+    app = create_app(clock=FakeClock(), limits=limits)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task_id = await _new_task(client, 1000)
+        url = f"/v1/tasks/{task_id}/calls"
+        await client.post(url, json={"agent_id": "a", "cost": 16})  # promised, slot to ~2.3 s
+
+        overloaded = await client.post(url, json={"agent_id": "b", "cost": 16})
+        too_large = await client.post(url, json={"agent_id": "c", "cost": 22})
+
+        assert (overloaded.status_code, overloaded.json()["kind"]) == (429, "overloaded")
+        assert "retry-after" not in overloaded.headers  # a hint, not a promise
+        assert RefusalOut.model_validate(overloaded.json()).retry_after_kind is RetryKind.HINT
+        assert (too_large.status_code, too_large.json()["kind"]) == (413, "cost_too_large")
+
+
+async def test_reading_a_task_does_not_show_budget_held_by_an_expired_promise() -> None:
+    clock = FakeClock()
+    app = create_app(clock=clock, limits=Limits(limit_units_per_s=10.0, burst_units=2.0))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task_id = await _new_task(client, 100)
+        url = f"/v1/tasks/{task_id}/calls"
+        promised = await client.post(url, json={"agent_id": "a", "cost": 7})
+        assert promised.status_code == 429
+        assert (await client.get(f"/v1/tasks/{task_id}")).json()["held"] == 7
+
+        await clock.advance(1.0 + 5.0 + 0.1)  # past the slot and its window; a never returns
+
+        assert (await client.get(f"/v1/tasks/{task_id}")).json()["held"] == 0

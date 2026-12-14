@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from tollbooth.backend import Backend
 from tollbooth.clock import Clock, Seconds
 from tollbooth.errors import TransportError
-from tollbooth.ledger import BudgetRefused, Ledger, TaskSnapshot
-from tollbooth.refusals import Refusal, backend_failed, budget_exhausted
+from tollbooth.gate import Gate, Limits
+from tollbooth.ledger import Ledger, TaskSnapshot
+from tollbooth.refusals import Refusal, backend_failed
 
 
 @dataclass(slots=True, frozen=True)
@@ -22,17 +23,29 @@ type CallResult = Admitted | Refusal
 
 class Admission:
     def __init__(
-        self, ledger: Ledger, backend: Backend, clock: Clock, *, call_timeout_s: Seconds = 5.0
+        self,
+        ledger: Ledger,
+        backend: Backend,
+        clock: Clock,
+        *,
+        limits: Limits | None = None,
+        call_timeout_s: Seconds = 5.0,
     ) -> None:
         self._ledger = ledger
+        self._gate = Gate(ledger, limits or Limits())
         self._backend = backend
         self._clock = clock
         self._call_timeout_s = call_timeout_s
 
+    def task(self, task_id: str) -> TaskSnapshot:
+        """The task's ledger as of now: expired promises no longer hold budget."""
+        self._gate.sweep(self._clock.monotonic())
+        return self._ledger.snapshot(task_id)
+
     async def call(self, task_id: str, agent_id: str, cost: int) -> CallResult:
-        reservation = self._ledger.reserve(task_id, agent_id, cost)
-        if isinstance(reservation, BudgetRefused):
-            return budget_exhausted(reservation.task, cost)
+        reservation = self._gate.decide(self._clock.monotonic(), task_id, agent_id, cost)
+        if isinstance(reservation, Refusal):
+            return reservation
         consumed, failure = 0, None
         try:
             async with self._clock.timeout(self._call_timeout_s):
