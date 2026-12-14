@@ -15,7 +15,7 @@ def _failed(result: ScenarioResult) -> list[str]:
 
 
 def test_the_scenarios_for_this_slice_exist() -> None:
-    assert {"fanout", "herd", "overload", "brownout"} <= set(SCENARIOS)
+    assert {"fanout", "herd", "overload", "brownout", "outage"} <= set(SCENARIOS)
 
 
 @pytest.mark.parametrize("seed", FAST)
@@ -186,6 +186,24 @@ def test_brownout_never_breaks_a_promise_silently(seed: int) -> None:
     assert result.refusals_by_kind.get("capacity_reduced", 0) > 0
 
 
+@pytest.mark.parametrize("seed", FAST)
+def test_outage_blocks_traffic_and_reopens_on_the_first_good_check(seed: int) -> None:
+    """S4b: the backend fails every call for 10 s, then recovers."""
+    result = run_scenario("outage", seed)
+
+    assert _failed(result) == []
+    assert {"S4b", "I4"} <= {c.id for c in result.checks}
+    summary = result.summary
+    assert summary["stopped_early"] == 0
+    assert 0 < summary["blocked_after_s"] <= 10.0
+    assert 0 <= summary["reopened_after_s"] <= 2.5  # within one check interval of recovery
+    assert summary["backend_calls_while_blocked"] <= 6  # health checks only
+    assert summary["silent_refusals"] == 0
+    assert result.refusals_by_kind["backend_unavailable"] > 0
+    after = [b.completed_units for b in result.timeline if 30 <= b.t < 38]
+    assert min(after) > 30  # traffic really came back
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("seed", REST)
 def test_all_criteria_hold_over_the_remaining_seeds(seed: int) -> None:
@@ -194,3 +212,4 @@ def test_all_criteria_hold_over_the_remaining_seeds(seed: int) -> None:
     test_herd_keeps_every_promise_without_overloading_the_backend(seed)
     test_overload_keeps_the_backend_useful_at_three_times_capacity(seed)
     test_brownout_never_breaks_a_promise_silently(seed)
+    test_outage_blocks_traffic_and_reopens_on_the_first_good_check(seed)

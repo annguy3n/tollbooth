@@ -348,7 +348,12 @@ split so that something a reviewer can open exists early and the outage work com
 
 ### Slice 4C: outage (S4b)
 
-- Scope: the outage block and health check, and the `outage` scenario.
+- Scope: the outage block and health check, and the `outage` scenario. Built as decided, with
+  these details: a window needs at least 10 calls to be judged; the health check is one real
+  call every 2 s; only failed calls count, not timeouts, which are overload and belong to the
+  feedback loop (so an outage that shows only as timeouts is not detected by the block); the
+  call whose failure trips the block is itself answered `backend_unavailable`; a health check
+  whose client disconnects hands its turn to the next caller.
 - Acceptance: S4 (b) passes over 200 seeds.
 - Tests: outage open and reopen.
 

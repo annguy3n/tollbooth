@@ -30,6 +30,7 @@ _STATUS: dict[Kind, int] = {
     Kind.BUDGET_EXHAUSTED: 409,
     Kind.COST_TOO_LARGE: 413,
     Kind.BACKEND_FAILED: 502,
+    Kind.BACKEND_UNAVAILABLE: 503,
     Kind.ESTIMATE_EXCEEDED: 409,
     Kind.TOO_MANY_AGENTS: 409,
     Kind.TOO_MANY_IN_FLIGHT: 429,
@@ -50,6 +51,9 @@ Admission control that agents can reason about.
 * **Bounded state.** The service is open, so it is capped: 1000 tasks (creating one more
   evicts the oldest idle task), 1000 agents per task (`too_many_agents` for a new one), 500
   backend calls at once (`too_many_in_flight`) and 2 scenario runs at once.
+* **An outage block.** When half the backend calls of the last 10 s have failed, calls are
+  refused with `backend_unavailable` and promises are withdrawn. One real call every 2 s
+  checks the backend; the first that succeeds reopens.
 * **A simulated backend.** Admitted calls run on a modelled database: 100 units/s of capacity,
   latency that climbs as it fills, and estimates that are sometimes too low (the call is then
   stopped at its estimate: `estimate_exceeded`).
@@ -289,6 +293,11 @@ def create_app(
                 "A `Retry-After` header is sent only when the retry is a promise.",
             },
             502: {"model": RefusalOut, "description": "Admitted, but the backend failed."},
+            503: {
+                "model": RefusalOut,
+                "description": "Refused: `backend_unavailable`. The backend is failing and "
+                "traffic is blocked until a health check succeeds.",
+            },
         },
     )
     async def call(task_id: TaskId, body: CallIn) -> Response | AdmittedOut:

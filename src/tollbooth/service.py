@@ -5,10 +5,17 @@ from dataclasses import dataclass
 from tollbooth.backend import Backend
 from tollbooth.clock import Clock, Seconds
 from tollbooth.controller import Controller, LoopParams
-from tollbooth.errors import TransportError
+from tollbooth.errors import BackendTimeout, TransportError
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Ledger, TaskSnapshot
-from tollbooth.refusals import Refusal, backend_failed, estimate_exceeded, too_many_in_flight
+from tollbooth.outage import Breaker, OutageParams
+from tollbooth.refusals import (
+    Refusal,
+    backend_failed,
+    backend_unavailable,
+    estimate_exceeded,
+    too_many_in_flight,
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -31,6 +38,7 @@ class Admission:
         *,
         limits: Limits | None = None,
         loop: LoopParams | None = None,
+        outage: OutageParams | None = None,
         call_timeout_s: Seconds = 5.0,
         max_in_flight: int = 500,
     ) -> None:
@@ -38,6 +46,7 @@ class Admission:
         self._ledger = ledger
         self._gate = Gate(ledger, limits)
         self._loop = Controller(loop or LoopParams(), limits.limit_units_per_s)
+        self._breaker = Breaker(outage or OutageParams())
         self._backend = backend
         self._clock = clock
         self._call_timeout_s = call_timeout_s
@@ -63,27 +72,44 @@ class Admission:
         limit = self._loop.advance(now)
         if limit != self._gate.limit:
             self._gate.set_limit(now, limit)
+        probing = self._breaker.blocked  # if let through while blocked, this is the health check
+        next_check_in = self._breaker.gate(now)
+        if next_check_in is not None:
+            return self._gate.blocked(now, task_id, agent_id, next_check_in)
         reservation = self._gate.decide(now, task_id, agent_id, cost)
         if isinstance(reservation, Refusal):
+            if probing:
+                self._breaker.probe_unused()
             return reservation
         self._loop.admitted(cost)
-        consumed, exceeded, failure = 0, False, None
+        consumed, exceeded, failure, timed_out, answered = 0, False, None, False, False
         self.in_flight += 1
         try:
             async with self._clock.timeout(self._call_timeout_s):
                 ran = await self._backend.run(cost)
                 # The hold is a hard cap whatever the backend reports.
                 consumed, exceeded = max(0, min(ran.consumed, cost)), ran.exceeded
-        except TimeoutError:
-            failure = f"no answer within {self._call_timeout_s:g} s"
+            answered = True
+        except (TimeoutError, BackendTimeout) as exc:
+            failure = str(exc) or f"no answer within {self._call_timeout_s:g} s"
+            timed_out = answered = True
         except TransportError as exc:
-            failure = str(exc)
+            failure, answered = str(exc), True
         finally:
             # Runs on success, failure and cancellation alike: the hold is released exactly once.
             self.in_flight -= 1
             self._ledger.settle(reservation, consumed)
-        self._loop.completed(self._clock.monotonic() - now)  # not reached on cancellation
+            if probing and not answered:  # cancelled mid-check: the next caller checks instead
+                self._breaker.probe_unused()
+        done = self._clock.monotonic()
+        self._loop.completed(done - now)  # not reached on cancellation
+        # A timeout is overload, which the feedback loop handles; only a failed call counts here.
+        change = self._breaker.record(done, ok=failure is None or timed_out, probe=probing)
+        if change == "blocked":
+            self._gate.revoke_all(done)
         task = self._ledger.snapshot(task_id)
+        if failure is not None and self._breaker.blocked and (probing or change == "blocked"):
+            return backend_unavailable(self._breaker.next_check_in(done), None)
         if failure is not None:
             return backend_failed(task, cost, failure)
         if exceeded:

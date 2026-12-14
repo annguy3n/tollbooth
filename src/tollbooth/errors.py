@@ -17,6 +17,10 @@ class UnknownHold(TollboothError):
     """The hold was already released, or never existed: a hold is released exactly once."""
 
 
+class BackendTimeout(TransportError):
+    """The backend gave no answer in time: a sign of overload, not of an outage."""
+
+
 class BadScenario(TollboothError, ValueError):
     """A scenario request names no scenario, or a parameter that is unknown or out of range."""
 

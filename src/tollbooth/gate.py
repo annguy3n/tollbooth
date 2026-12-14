@@ -20,6 +20,7 @@ from tollbooth.refusals import (
     Lost,
     LostPromise,
     Refusal,
+    backend_unavailable,
     budget_exhausted,
     capacity_reduced,
     cost_too_large,
@@ -187,11 +188,19 @@ class Gate:
             return None
         return Lost(lost.why, None if lost.expired_at is None else now - lost.expired_at)
 
-    def _drop(self, key: _Key, promise: _Promise, now: Seconds, why: LostPromise) -> None:
+    def _drop(
+        self,
+        key: _Key,
+        promise: _Promise,
+        now: Seconds,
+        why: LostPromise,
+        *,
+        keep_slot: bool = False,  # the caller removes the slots itself, all at once
+    ) -> None:
         """Release everything a promise holds and remember why, for its owner's next contact."""
         del self._promises[key]
         self._ledger.settle(promise.hold, 0)
-        if promise.slot.end > now and promise.slot in self._slots:
+        if not keep_slot and promise.slot.end > now and promise.slot in self._slots:
             self._slots.remove(promise.slot)  # an unused future slot goes back to the limit
             self._queued_units -= promise.slot.cost
         expired_at = promise.expires_at if why is LostPromise.EXPIRED else None
@@ -212,6 +221,19 @@ class Gate:
             if now - self._lost[key].noted_at <= _NOTE_TTL:
                 break
             del self._lost[key]
+
+    def revoke_all(self, now: Seconds) -> None:
+        """The backend is down: withdraw every promise and release its budget hold."""
+        self._refill(now)
+        for key, promise in list(self._promises.items()):
+            self._drop(key, promise, now, LostPromise.REVOKED, keep_slot=True)
+        self._slots = deque(slot for slot in self._slots if slot.end <= now)
+        self._queued_units = sum(slot.cost for slot in self._slots)
+
+    def blocked(self, now: Seconds, task_id: str, agent_id: str, next_check_in: Seconds) -> Refusal:
+        """The refusal while traffic is blocked. Tells a caller whose promise was revoked."""
+        self._ledger.require(task_id)
+        return backend_unavailable(next_check_in, self._lost_note((task_id, agent_id), now))
 
     @property
     def notes(self) -> int:

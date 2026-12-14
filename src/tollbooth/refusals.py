@@ -17,6 +17,7 @@ class Kind(StrEnum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     COST_TOO_LARGE = "cost_too_large"
     BACKEND_FAILED = "backend_failed"
+    BACKEND_UNAVAILABLE = "backend_unavailable"
     ESTIMATE_EXCEEDED = "estimate_exceeded"
     TOO_MANY_AGENTS = "too_many_agents"
     TOO_MANY_IN_FLIGHT = "too_many_in_flight"
@@ -104,8 +105,8 @@ def _refusal(
         preface = "You asked for more than your reservation covered, so it was released. "
     else:
         preface = (
-            "Your earlier reservation was withdrawn: the limit was cut and your slot could no "
-            "longer be kept within the longest wait. "
+            "Your earlier reservation was withdrawn: the limit was cut, or the backend went "
+            "down, and your slot could no longer be kept. "
         )
     return Refusal(
         kind,
@@ -338,4 +339,23 @@ def too_many_in_flight(in_flight: int, max_in_flight: int) -> Refusal:
             ),
             NextStep("report_upward", "If it keeps happening, tell the parent agent."),
         ),
+    )
+
+
+def backend_unavailable(next_check_in: Seconds, lost: Lost | None) -> Refusal:
+    return _refusal(
+        Kind.BACKEND_UNAVAILABLE,
+        "The backend is failing, so no calls are being sent to it. Nothing was reserved or "
+        f"charged. It is checked again in {next_check_in:.1f} s; whether it will be back by "
+        "then is not known.",
+        {"next_check_in_s": next_check_in},
+        next_check_in,
+        RetryKind.HINT,
+        (
+            NextStep(
+                "wait_then_retry", "Wait retry_after_s and ask again; admission is not guaranteed."
+            ),
+            NextStep("report_upward", "If the work is urgent, tell the parent agent."),
+        ),
+        lost=lost,
     )

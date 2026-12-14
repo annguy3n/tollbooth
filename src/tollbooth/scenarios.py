@@ -20,7 +20,15 @@ from tollbooth.controller import Controller, LoopParams
 from tollbooth.errors import BadScenario
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Caps, Ledger
-from tollbooth.refusals import Kind, Refusal, RetryKind, backend_failed, estimate_exceeded
+from tollbooth.outage import Breaker, OutageParams
+from tollbooth.refusals import (
+    Kind,
+    Refusal,
+    RetryKind,
+    backend_failed,
+    backend_unavailable,
+    estimate_exceeded,
+)
 
 type Number = int | float
 type GateFactory = Callable[[Ledger, Limits], Gate]
@@ -119,6 +127,9 @@ class _World(_Loop):
         self.gate = gate_factory(self.ledger, limits)
         self.model = BackendModel(backend, random.Random(self.rng.getrandbits(64)))
         self.controller = Controller(LoopParams(), limits.limit_units_per_s)
+        self.breaker = Breaker(OutageParams())
+        self.breaker_log: list[tuple[Seconds, str]] = []  # when traffic was blocked and reopened
+        self.probes = 0  # backend calls made as health checks
         self.offered: Counter[int] = Counter()
         self.completed: Counter[int] = Counter()
         self._limit_at: dict[int, float] = {}
@@ -150,10 +161,19 @@ class _World(_Loop):
     ) -> Refusal | None:
         """One request, as `Admission.call` handles it: decide, run on the backend, settle."""
         self.requests += 1
+        probing = self.breaker.blocked
+        next_check_in = self.breaker.gate(self.now)
+        if next_check_in is not None:
+            blocked = self.gate.blocked(self.now, task_id, agent_id, next_check_in)
+            self._record(blocked)
+            return blocked
         hold = self.gate.decide(self.now, task_id, agent_id, cost)
         if isinstance(hold, Refusal):
+            if probing:
+                self.breaker.probe_unused()
             self._record(hold)
             return hold
+        self.probes += probing
         outcome = self.model.start(self.now, cost)
         self.admissions.append((self.now, cost))
         self.controller.admitted(cost)
@@ -163,8 +183,17 @@ class _World(_Loop):
             self.controller.completed(outcome.duration_s)
             if outcome.status in ("ok", "estimate_exceeded") and outcome.duration_s <= 1.0:
                 self.completed[int(self.now)] += cost
+            # A timeout is overload, which the feedback loop handles; only a failure counts.
+            failed = outcome.status == "failed"
+            change = self.breaker.record(self.now, ok=not failed, probe=probing)
+            if change is not None:
+                self.breaker_log.append((self.now, change))
+            if change == "blocked":
+                self.gate.revoke_all(self.now)
             if outcome.status == "estimate_exceeded":
                 self._record(estimate_exceeded(self.ledger.snapshot(task_id), cost))
+            elif failed and self.breaker.blocked and (probing or change == "blocked"):
+                self._record(backend_unavailable(self.breaker.next_check_in(self.now), None))
             elif outcome.status != "ok":
                 self._record(backend_failed(self.ledger.snapshot(task_id), cost, outcome.status))
             done(outcome)
@@ -627,6 +656,84 @@ def _brownout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> S
     return world.result("brownout", seed, params, checks, summary)
 
 
+def _outage(seed: int, params: dict[str, int], gate_factory: GateFactory) -> ScenarioResult:
+    duration, start, length = 40.0, _DROP_AT_S, float(params["outage_s"])
+    backend = BackendParams(estimate_error=0.0)
+    rate = 0.7 * backend.capacity_units_per_s
+    world = _World(seed, gate_factory, Limits(), backend)
+    task = world.ledger.create(10**9).task_id
+    tally: Counter[str] = Counter()
+    ids = itertools.count()
+
+    def switch(down: bool) -> None:
+        world.model.params = replace(backend, outage=down)
+
+    def attempt(agent: str, tries: int, on_promise: bool) -> None:
+        refusal = world.call(task, agent, 1, lambda outcome: None)
+        tally["promise_returns"] += on_promise
+        if refusal is None:
+            tally["promise_kept"] += on_promise
+            return
+        told = (
+            refusal.kind in (Kind.CAPACITY_REDUCED, Kind.BACKEND_UNAVAILABLE)
+            or refusal.lost_promise is not None
+        )
+        tally["told"] += on_promise and told
+        tally["silent"] += on_promise and not told
+        if refusal.retry_after_s is not None and tries < 8:  # waits as told, hint or promise
+            back = world.now + refusal.retry_after_s + world.late()
+            promised = refusal.retry_after_kind is RetryKind.PROMISE
+            world.at(back, partial(attempt, agent, tries + 1, promised))
+        else:
+            tally["gave_up"] += 1
+
+    def arrive() -> None:
+        world.offered[int(world.now)] += 1
+        attempt(f"c{next(ids)}", 0, False)
+
+    world.at(start, partial(switch, True))
+    world.at(start + length, partial(switch, False))
+    _arrivals(world, world.rng, rate, rate, duration)(arrive)
+    world.run()
+
+    blocked_at = next((t for t, what in world.breaker_log if what == "blocked"), None)
+    reopened_at = next((t for t, what in world.breaker_log if what == "reopened"), None)
+    blocked_after = -1.0 if blocked_at is None else blocked_at - start
+    reopened_after = -1.0 if reopened_at is None else reopened_at - (start + length)
+    window, interval = OutageParams().window_s, OutageParams().check_interval_s
+    checks = (
+        Check(
+            "S4b",
+            "When half the calls fail over 10 s, traffic is blocked; it reopens at the first "
+            "successful check.",
+            0 <= blocked_after <= window and 0 <= reopened_after <= interval + _LATE_S,
+            f"blocked {blocked_after:.1f} s into the outage and reopened {reopened_after:.1f} s "
+            f"after the backend recovered; {world.probes} backend calls were made while "
+            "blocked, all of them health checks",
+        ),
+        Check(
+            "I4",
+            "A client whose promise was withdrawn is told so on its next contact.",
+            tally["silent"] == 0,
+            f"of {tally['promise_returns']} returns on a promise, {tally['promise_kept']} were "
+            f"admitted, {tally['told']} were told why not, {tally['silent']} were not told",
+        ),
+    )
+    summary: dict[str, Number] = {
+        "outage_starts_at_s": start,
+        "outage_lasts_s": length,
+        "blocked_after_s": round(blocked_after, 2),
+        "reopened_after_s": round(reopened_after, 2),
+        "backend_calls_while_blocked": world.probes,
+        "calls_failed_before_the_block": world.refusals["backend_failed"],
+        "returns_on_promise": tally["promise_returns"],
+        "silent_refusals": tally["silent"],
+        "clients_gave_up": tally["gave_up"],
+        "requests_total": world.requests,
+    }
+    return world.result("outage", seed, params, checks, summary)
+
+
 SCENARIOS: dict[str, Scenario] = {
     "fanout": Scenario(
         "Subagents share one task budget and all start at once. Each keeps calling (1 to 10 "
@@ -665,6 +772,14 @@ SCENARIOS: dict[str, Scenario] = {
         "no longer fit are moved or withdrawn, and their owners are told on their next contact.",
         {"capacity_after": Param(40, 20, 80, "Backend capacity after the drop, in units/s.")},
         _brownout,
+    ),
+    "outage": Scenario(
+        "Arrivals hold at 0.7x the backend's capacity and clients wait as told. At 15 s the "
+        "backend starts failing every call, then recovers. Once half the calls of the last "
+        "10 s have failed, traffic is blocked and promises are withdrawn; one real call every "
+        "2 s checks the backend, and the first that succeeds reopens.",
+        {"outage_s": Param(10, 6, 15, "How long the backend fails every call, in seconds.")},
+        _outage,
     ),
 }
 

@@ -105,12 +105,6 @@
     </section>
 
     <section>
-      <h2 id="numbers-title">Numbers</h2>
-      <p class="note" id="numbers-note"></p>
-      <table><thead id="numbers-head"></thead><tbody id="numbers"></tbody></table>
-    </section>
-
-    <section>
       <h2>What happened, second by second</h2>
       <p class="note">Simulated time. Hover a chart for its values.</p>
       <div id="budget-block">
@@ -125,6 +119,14 @@
       <div class="chart" id="chart-refused" style="max-width:520px"></div>
       <details><summary>Show as a table</summary>
         <table><thead id="timeline-head"></thead><tbody id="timeline"></tbody></table>
+      </details>
+    </section>
+
+    <section>
+      <details class="fold">
+        <summary><span id="numbers-title" style="color:var(--ink);font-size:17px;font-weight:600;margin:0">Numbers</span></summary>
+        <p class="note" id="numbers-note" style="margin-top:8px"></p>
+        <table><thead id="numbers-head"></thead><tbody id="numbers"></tbody></table>
       </details>
     </section>
 
@@ -299,6 +301,11 @@ const KPIS = {
     ["Load offered", `${fmt(s.offered_pct_of_capacity)} %`, "of backend capacity"],
     ["Backend timeouts", fmt(s.backend_timeouts), `with no admission control: ${fmt(b.backend_timeouts)}`],
     ["Clients turned away", fmt(s.clients_turned_away), "told the queue was too long, with a hint"],
+  ],
+  outage: (s) => [
+    ["Traffic blocked after", `${fmt(s.blocked_after_s)} s`, `of the backend failing every call for ${fmt(s.outage_lasts_s)} s`],
+    ["Reopened after", `${fmt(s.reopened_after_s)} s`, "of the backend recovering"],
+    ["Backend calls while blocked", fmt(s.backend_calls_while_blocked), `health checks only; ${fmt(s.calls_failed_before_the_block)} calls failed before the block`],
   ],
   brownout: (s) => [
     ["Silent refusals", fmt(s.silent_refusals), `of ${fmt(s.returns_on_promise)} clients returning on a promise`],

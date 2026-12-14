@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from tollbooth.clock import Clock, Seconds
-from tollbooth.errors import TransportError
+from tollbooth.errors import BackendTimeout, TransportError
 
 
 @dataclass(slots=True, frozen=True)
@@ -106,7 +106,7 @@ class SimulatedBackend:
             case "failed":
                 raise TransportError("the backend failed the call")
             case "timeout":
-                raise TransportError(f"the backend timed out after {outcome.duration_s:g} s")
+                raise BackendTimeout(f"the backend timed out after {outcome.duration_s:g} s")
             case "estimate_exceeded":
                 return Ran(outcome.consumed, exceeded=True)
             case "ok":
