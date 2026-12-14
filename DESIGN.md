@@ -54,7 +54,7 @@ The owner's, in the owner's words, each with how this prototype treats it.
 
 | | Assumption | Status |
 |---|---|---|
-| A1 | A hosted URL can be live within the first 90 minutes | **Confirmed by spike (2026-12-14).** A minimal FastAPI container on a throwaway branch was live on Render's free tier, serving `/healthz` and `/docs`, 38 s after the service was created. Slice 1 still has to do it with the real app. |
+| A1 | A hosted URL can be live within the first 90 minutes | **Confirmed (2026-12-14).** A spike container was live on Render's free tier 38 s after the service was created, and slice 1's real app was serving `/docs` and a `budget_exhausted` refusal at the public URL minutes after the slice started, well inside the 90. |
 | A2 | The simulated backend is a fair model of a real one under load | **Accepted by the owner as modelled below; not confirmable here.** Parameters are visible so a reviewer can judge. |
 | A3 | Models act on structured refusals better than on bare errors (429) | **Supported by a small spike, not confirmed.** Haiku and Sonnet subagents, 6 one-shot situations, 2 runs each: a good next step in 24 of 24 with structured refusals and 8 of 24 with bare errors (0 of 8 on the two budget cases). Small sample, questionnaire rather than a real tool loop, scoring rules written by the agent. Treated as supported, not confirmed **[decided]**; a proper LLM eval comes later. |
 | A4 | Models can wait if we give an appropriate `retry_after` | **Untested.** Scenarios model clients that wait and clients that do not. |
