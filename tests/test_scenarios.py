@@ -2,6 +2,7 @@ import itertools
 
 import pytest
 
+from tollbooth.errors import BadScenario
 from tollbooth.gate import Gate
 from tollbooth.ledger import Hold
 from tollbooth.refusals import Refusal, overloaded
@@ -68,7 +69,7 @@ def test_a_scenario_is_a_pure_function_of_name_seed_and_params() -> None:
 
 def test_the_largest_allowed_run_is_cut_short_instead_of_running_long() -> None:
     """The endpoint is public: a run is bounded in events, and says when it was cut."""
-    biggest = run_scenario("herd", 1, {"agents": 2000, "cost": 5})
+    biggest = run_scenario("herd", 1, {"agents": 2000, "cost": 2})
 
     assert biggest.summary["stopped_early"] == 1
     assert biggest.summary["requests_total"] <= 60_000
@@ -184,6 +185,13 @@ def test_brownout_never_breaks_a_promise_silently(seed: int) -> None:
     assert result.summary["promises_moved_or_revoked"] > 0  # the drop really bit
     assert result.summary["limit_at_end_units_per_s"] < result.summary["capacity_after_units_per_s"]
     assert result.refusals_by_kind.get("capacity_reduced", 0) > 0
+    # Recovery is reported: when the last backend timeout came back, and the work done after it.
+    assert result.summary["backend_timeouts"] > 0
+    assert 0 < result.summary["timeouts_stopped_after_s"] <= 10
+    assert result.summary["timeouts_after_recovery"] <= 20  # the burst ends; strays are counted
+    assert 40 < result.summary["completed_after_recovery_pct_of_capacity"] <= 100
+    rate, after = "completed_after_recovery_units_per_s", "capacity_after_units_per_s"
+    assert result.summary[rate] <= result.summary[after]
 
 
 @pytest.mark.parametrize("seed", FAST)
@@ -200,6 +208,9 @@ def test_outage_blocks_traffic_and_reopens_on_the_first_good_check(seed: int) ->
     assert summary["backend_calls_while_blocked"] <= 6  # health checks only
     assert summary["silent_refusals"] == 0
     assert result.refusals_by_kind["backend_unavailable"] > 0
+    # Arrivals exceed capacity, so a queue of promises is waiting when the block trips.
+    assert summary["promises_withdrawn_at_block"] >= 100
+    assert summary["told_promise_withdrawn"] >= 100
     after = [b.completed_units for b in result.timeline if 30 <= b.t < 38]
     assert min(after) > 30  # traffic really came back
 
@@ -213,3 +224,15 @@ def test_all_criteria_hold_over_the_remaining_seeds(seed: int) -> None:
     test_overload_keeps_the_backend_useful_at_three_times_capacity(seed)
     test_brownout_never_breaks_a_promise_silently(seed)
     test_outage_blocks_traffic_and_reopens_on_the_first_good_check(seed)
+
+
+def test_herd_cost_is_limited_to_the_range_the_promise_holds_in() -> None:
+    assert SCENARIOS["herd"].params["cost"].high == 2
+    with pytest.raises(BadScenario):
+        run_scenario("herd", 1, {"cost": 3})
+    assert _failed(run_scenario("herd", 1, {"cost": 2})) == []
+
+
+def test_overload_says_why_its_target_is_65_percent_and_what_blind_clients_cost() -> None:
+    about = SCENARIOS["overload"].description
+    assert "65 %" in about and "hint instead of a promise" in about

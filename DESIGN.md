@@ -346,6 +346,15 @@ split so that something a reviewer can open exists early and the outage work com
 - Acceptance: S4 (a) passes over 200 seeds.
 - Tests: rescheduling unit tests; I4 tests.
 
+### Scenario review **[decided 2026-12-14]**
+
+- Brownout reports recovery: the seconds until timeouts stop after the drop, the work completed
+  from then on, and any timeouts later. These are reported numbers, not a criterion.
+- Outage runs at 1.5x capacity so a queue of promises is waiting when traffic is blocked.
+- Overload keeps the full `blind_pct` slider; its description says why 65 % is the target and
+  that repeat no-shows would be downgraded to a hint (not built).
+- Herd `cost` is limited to 1 to 2.
+
 ### Slice 4C: outage (S4b)
 
 - Scope: the outage block and health check, and the `outage` scenario. Built as decided, with

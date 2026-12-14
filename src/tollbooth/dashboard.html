@@ -306,11 +306,14 @@ const KPIS = {
     ["Traffic blocked after", `${fmt(s.blocked_after_s)} s`, `of the backend failing every call for ${fmt(s.outage_lasts_s)} s`],
     ["Reopened after", `${fmt(s.reopened_after_s)} s`, "of the backend recovering"],
     ["Backend calls while blocked", fmt(s.backend_calls_while_blocked), `health checks only; ${fmt(s.calls_failed_before_the_block)} calls failed before the block`],
+    ["Promises withdrawn", fmt(s.promises_withdrawn_at_block), `${fmt(s.told_promise_withdrawn)} owners came back and were told; ${fmt(s.silent_refusals)} were not told`],
   ],
   brownout: (s) => [
     ["Silent refusals", fmt(s.silent_refusals), `of ${fmt(s.returns_on_promise)} clients returning on a promise`],
     ["Promises moved or withdrawn", fmt(s.promises_moved_or_revoked), "each owner was told on its next contact"],
     ["Limit, before and after", `${fmt(s.limit_before_drop_units_per_s)} \u2192 ${fmt(s.limit_at_end_units_per_s)}`, `units/s; capacity fell to ${fmt(s.capacity_after_units_per_s)}`],
+    ["Timeouts stopped after", `${fmt(s.timeouts_stopped_after_s)} s`, `of the drop; ${fmt(s.backend_timeouts)} calls timed out, ${fmt(s.timeouts_after_recovery)} of them later`],
+    ["Completed after recovery", `${fmt(s.completed_after_recovery_units_per_s)} units/s`, `${fmt(s.completed_after_recovery_pct_of_capacity)} % of the reduced capacity`],
   ],
 };
 function renderKpis(result) {

@@ -23,6 +23,7 @@ from tollbooth.ledger import Caps, Ledger
 from tollbooth.outage import Breaker, OutageParams
 from tollbooth.refusals import (
     Kind,
+    LostPromise,
     Refusal,
     RetryKind,
     backend_failed,
@@ -130,6 +131,8 @@ class _World(_Loop):
         self.breaker = Breaker(OutageParams())
         self.breaker_log: list[tuple[Seconds, str]] = []  # when traffic was blocked and reopened
         self.probes = 0  # backend calls made as health checks
+        self.revoked_at_block = 0  # promises withdrawn when traffic was blocked
+        self.timeouts_at: Counter[int] = Counter()  # timed-out calls, by the second they returned
         self.offered: Counter[int] = Counter()
         self.completed: Counter[int] = Counter()
         self._limit_at: dict[int, float] = {}
@@ -189,7 +192,9 @@ class _World(_Loop):
             if change is not None:
                 self.breaker_log.append((self.now, change))
             if change == "blocked":
-                self.gate.revoke_all(self.now)
+                self.revoked_at_block += self.gate.revoke_all(self.now)
+            if outcome.status == "timeout":
+                self.timeouts_at[int(self.now)] += 1
             if outcome.status == "estimate_exceeded":
                 self._record(estimate_exceeded(self.ledger.snapshot(task_id), cost))
             elif failed and self.breaker.blocked and (probing or change == "blocked"):
@@ -622,6 +627,16 @@ def _brownout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> S
 
     limit_before = world._limit_at.get(int(_DROP_AT_S) - 1, world.controller.limit)
     limit_end = world._limit_at.get(int(duration), world.controller.limit)
+    # Recovery: the first whole second after the drop in which no timed-out call came back,
+    # once any had (a call that times out returns 2 s after it started). The work finished is
+    # counted from then until arrivals stop; timeouts after that second are reported apart.
+    first = min((s for s in world.timeouts_at if s >= _DROP_AT_S), default=None)
+    recovered = int(_DROP_AT_S)
+    if first is not None:
+        recovered = next(s for s in itertools.count(first) if s not in world.timeouts_at)
+    later = sum(n for s, n in world.timeouts_at.items() if s > recovered)
+    settled = range(recovered, int(duration))
+    done_after = sum(world.completed[s] for s in settled) / max(1, len(settled))
     checks = (
         Check(
             "S4a",
@@ -651,6 +666,10 @@ def _brownout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> S
         "silent_refusals": tally["silent"],
         "clients_turned_away": tally["shed"],
         "backend_timeouts": world.model.timeouts,
+        "timeouts_stopped_after_s": recovered - _DROP_AT_S,
+        "timeouts_after_recovery": later,
+        "completed_after_recovery_units_per_s": round(done_after, 1),
+        "completed_after_recovery_pct_of_capacity": round(100 * done_after / after, 1),
         "requests_total": world.requests,
     }
     return world.result("brownout", seed, params, checks, summary)
@@ -659,7 +678,7 @@ def _brownout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> S
 def _outage(seed: int, params: dict[str, int], gate_factory: GateFactory) -> ScenarioResult:
     duration, start, length = 40.0, _DROP_AT_S, float(params["outage_s"])
     backend = BackendParams(estimate_error=0.0)
-    rate = 0.7 * backend.capacity_units_per_s
+    rate = 1.5 * backend.capacity_units_per_s  # above capacity, so promises are queued
     world = _World(seed, gate_factory, Limits(), backend)
     task = world.ledger.create(10**9).task_id
     tally: Counter[str] = Counter()
@@ -680,10 +699,14 @@ def _outage(seed: int, params: dict[str, int], gate_factory: GateFactory) -> Sce
         )
         tally["told"] += on_promise and told
         tally["silent"] += on_promise and not told
-        if refusal.retry_after_s is not None and tries < 8:  # waits as told, hint or promise
+        tally["withdrawn"] += refusal.lost_promise is LostPromise.REVOKED
+        promised = refusal.retry_after_kind is RetryKind.PROMISE
+        waits = promised or refusal.kind is Kind.BACKEND_UNAVAILABLE  # until the next check
+        if waits and refusal.retry_after_s is not None and tries < 12:
             back = world.now + refusal.retry_after_s + world.late()
-            promised = refusal.retry_after_kind is RetryKind.PROMISE
             world.at(back, partial(attempt, agent, tries + 1, promised))
+        elif refusal.kind is Kind.OVERLOADED:
+            tally["shed"] += 1  # told the queue is too long: this client goes elsewhere
         else:
             tally["gave_up"] += 1
 
@@ -726,8 +749,11 @@ def _outage(seed: int, params: dict[str, int], gate_factory: GateFactory) -> Sce
         "reopened_after_s": round(reopened_after, 2),
         "backend_calls_while_blocked": world.probes,
         "calls_failed_before_the_block": world.refusals["backend_failed"],
+        "promises_withdrawn_at_block": world.revoked_at_block,
+        "told_promise_withdrawn": tally["withdrawn"],
         "returns_on_promise": tally["promise_returns"],
         "silent_refusals": tally["silent"],
+        "clients_turned_away": tally["shed"],
         "clients_gave_up": tally["gave_up"],
         "requests_total": world.requests,
     }
@@ -749,7 +775,7 @@ SCENARIOS: dict[str, Scenario] = {
         "0.5 s late). Run again against a plain rate limiter with the same limit.",
         {
             "agents": Param(1000, 1, 2000, "Agents arriving at the same instant."),
-            "cost": Param(1, 1, 5, "Units per call."),
+            "cost": Param(1, 1, 2, "Units per call."),
         },
         _herd,
     ),
@@ -758,7 +784,13 @@ SCENARIOS: dict[str, Scenario] = {
         "hold. Clients wait as told; `blind_pct` makes a share of them ignore the refusal, "
         "retry twice within a fraction of a second and leave, which wastes the slots promised "
         "to them. The limit is found by the feedback loop alone. "
-        "Measured after 15 s, against the same arrivals with nothing in front of the backend.",
+        "Measured after 15 s, against the same arrivals with nothing in front of the backend. "
+        "Why 65 %: latency rises steeply as the backend fills, so the loop holds the limit "
+        "where calls stay fast, around 60 to 85 units/s, and 30 % of it is kept free so that "
+        "every promise can be honoured. A cooperating client gets a fast call or a promise that "
+        "is kept; unprotected, the same load completes nothing in time. Each blind client "
+        "leaves a promised slot unused, so the figure falls as `blind_pct` rises. Planned, not "
+        "built: an agent that repeatedly fails to return gets a hint instead of a promise.",
         {
             "load_x": Param(3, 1, 4, "Peak arrivals, as a multiple of backend capacity."),
             "blind_pct": Param(0, 0, 100, "Share of clients that ignore refusals (%)."),
@@ -774,8 +806,9 @@ SCENARIOS: dict[str, Scenario] = {
         _brownout,
     ),
     "outage": Scenario(
-        "Arrivals hold at 0.7x the backend's capacity and clients wait as told. At 15 s the "
-        "backend starts failing every call, then recovers. Once half the calls of the last "
+        "Arrivals hold at 1.5x the backend's capacity, so a queue of promised clients is "
+        "waiting, and clients wait as told. At 15 s the backend starts failing every call, "
+        "then recovers. Once half the calls of the last "
         "10 s have failed, traffic is blocked and promises are withdrawn; one real call every "
         "2 s checks the backend, and the first that succeeds reopens.",
         {"outage_s": Param(10, 6, 15, "How long the backend fails every call, in seconds.")},

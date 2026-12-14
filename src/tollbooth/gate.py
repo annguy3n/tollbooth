@@ -222,13 +222,15 @@ class Gate:
                 break
             del self._lost[key]
 
-    def revoke_all(self, now: Seconds) -> None:
-        """The backend is down: withdraw every promise and release its budget hold."""
+    def revoke_all(self, now: Seconds) -> int:
+        """The backend is down: withdraw every promise and release its hold. Returns how many."""
         self._refill(now)
+        revoked = len(self._promises)
         for key, promise in list(self._promises.items()):
             self._drop(key, promise, now, LostPromise.REVOKED, keep_slot=True)
         self._slots = deque(slot for slot in self._slots if slot.end <= now)
         self._queued_units = sum(slot.cost for slot in self._slots)
+        return revoked
 
     def blocked(self, now: Seconds, task_id: str, agent_id: str, next_check_in: Seconds) -> Refusal:
         """The refusal while traffic is blocked. Tells a caller whose promise was revoked."""
