@@ -16,6 +16,7 @@ from functools import partial
 
 from tollbooth.backend import BackendModel, BackendParams, Outcome
 from tollbooth.clock import Seconds
+from tollbooth.controller import Controller, LoopParams
 from tollbooth.errors import BadScenario
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Ledger
@@ -26,7 +27,7 @@ type GateFactory = Callable[[Ledger, Limits], Gate]
 
 _LATE_S: Seconds = 0.5  # agents come back up to this long after the time they were given
 _HORIZON_S: Seconds = 900.0  # nothing is simulated past this
-_MAX_EVENTS = 30_000  # nor past this many events: a run on the public service stays cheap
+_MAX_EVENTS = 60_000  # nor past this many events: a run on the public service stays cheap
 
 
 @dataclass(slots=True, frozen=True)
@@ -44,6 +45,9 @@ class Bucket:
     t: Seconds
     admitted_units: int
     refused_calls: int
+    offered_units: int  # asked for by new arrivals (scenarios with an arrival stream)
+    completed_units: int  # finished within 1 s on the backend
+    limit_units_per_s: float  # the feedback loop's limit during this second
 
 
 @dataclass(slots=True, frozen=True)
@@ -56,7 +60,8 @@ class ScenarioResult:
     refusals_by_kind: dict[str, int]
     timeline: tuple[Bucket, ...]
     samples: tuple[Refusal, ...]  # the first refusal of each kind seen
-    baseline: dict[str, Number] | None = None  # the same run against a plain rate limiter
+    baseline: dict[str, Number] | None = None  # the same run against something simpler
+    baseline_name: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -106,6 +111,11 @@ class _World(_Loop):
         self.ledger = Ledger()
         self.gate = gate_factory(self.ledger, limits)
         self.model = BackendModel(backend, random.Random(self.rng.getrandbits(64)))
+        self.controller = Controller(LoopParams(), limits.limit_units_per_s)
+        self.offered: Counter[int] = Counter()
+        self.completed: Counter[int] = Counter()
+        self._limit_at: dict[int, float] = {}
+        self.at(0.0, self._tick)
         self.requests = 0
         self.admissions: list[tuple[Seconds, int]] = []
         self.refusals: Counter[str] = Counter()
@@ -114,6 +124,15 @@ class _World(_Loop):
 
     def late(self) -> Seconds:
         return self.rng.uniform(0.0, _LATE_S)
+
+    def _tick(self) -> None:
+        """The feedback loop, once a simulated second, for as long as anything else is queued."""
+        limit = self.controller.advance(self.now)
+        if limit != self.gate.limit:
+            self.gate.set_limit(self.now, limit)
+        self._limit_at[int(self.now)] = limit
+        if self._events:
+            self.at(self.now + 1.0, self._tick)
 
     def call(
         self, task_id: str, agent_id: str, cost: int, done: Callable[[Outcome], None]
@@ -126,14 +145,17 @@ class _World(_Loop):
             return hold
         outcome = self.model.start(self.now, cost)
         self.admissions.append((self.now, cost))
+        self.controller.admitted(cost)
 
         def finish() -> None:
             self.ledger.settle(hold, outcome.consumed)
-            task = self.ledger.snapshot(task_id)
+            self.controller.completed(outcome.duration_s)
+            if outcome.status in ("ok", "estimate_exceeded") and outcome.duration_s <= 1.0:
+                self.completed[int(self.now)] += cost
             if outcome.status == "estimate_exceeded":
-                self._record(estimate_exceeded(task, cost))
+                self._record(estimate_exceeded(self.ledger.snapshot(task_id), cost))
             elif outcome.status != "ok":
-                self._record(backend_failed(task, cost, outcome.status))
+                self._record(backend_failed(self.ledger.snapshot(task_id), cost, outcome.status))
             done(outcome)
 
         self.at(self.now + outcome.duration_s, finish)
@@ -159,8 +181,22 @@ class _World(_Loop):
         admitted: Counter[int] = Counter()
         for when, cost in self.admissions:
             admitted[int(when)] += cost
-        last = max([0, *admitted, *self._refused_at])
-        return tuple(Bucket(float(s), admitted[s], self._refused_at[s]) for s in range(last + 1))
+        last = max([0, *admitted, *self._refused_at, *self.offered, *self.completed])
+        limit = self.controller.limit
+        buckets = []
+        for s in range(last + 1):
+            limit = self._limit_at.get(s, limit)
+            buckets.append(
+                Bucket(
+                    float(s),
+                    admitted[s],
+                    self._refused_at[s],
+                    self.offered[s],
+                    self.completed[s],
+                    round(limit, 1),
+                )
+            )
+        return tuple(buckets)
 
     def result(
         self,
@@ -170,6 +206,7 @@ class _World(_Loop):
         checks: tuple[Check, ...],
         summary: dict[str, Number],
         baseline: dict[str, Number] | None = None,
+        baseline_name: str = "",
     ) -> ScenarioResult:
         return ScenarioResult(
             name,
@@ -181,6 +218,7 @@ class _World(_Loop):
             self.timeline(),
             tuple(self.samples[kind] for kind in sorted(self.samples)),
             baseline,
+            baseline_name,
         )
 
 
@@ -332,7 +370,7 @@ def _herd(seed: int, params: dict[str, int], gate_factory: GateFactory) -> Scena
         "last_admission_s": round(last_admission, 2),
     }
     baseline = _herd_baseline(seed, agents, cost, limits, backend)
-    return world.result("herd", seed, params, checks, summary, baseline)
+    return world.result("herd", seed, params, checks, summary, baseline, "Plain rate limiter")
 
 
 def _herd_baseline(
@@ -377,6 +415,124 @@ def _herd_baseline(
     }
 
 
+_RAMP_S: Seconds = 10.0  # overload: arrivals climb from half of capacity to the full load
+_WARM_UP_S: Seconds = 15.0  # overload: measured from here on
+
+
+def _arrivals(
+    loop: _Loop, rng: random.Random, peak_per_s: float, start_per_s: float, until: Seconds
+) -> Callable[[Callable[[], None]], None]:
+    """Poisson arrivals whose rate ramps from `start_per_s` to `peak_per_s`, then holds."""
+
+    def begin(on_arrival: Callable[[], None]) -> None:
+        def arrive() -> None:
+            on_arrival()
+            schedule()
+
+        def schedule() -> None:
+            ramp = min(1.0, loop.now / _RAMP_S)
+            when = loop.now + rng.expovariate(start_per_s + (peak_per_s - start_per_s) * ramp)
+            if when < until:
+                loop.at(when, arrive)
+
+        schedule()
+
+    return begin
+
+
+def _overload(seed: int, params: dict[str, int], gate_factory: GateFactory) -> ScenarioResult:
+    duration, blind_share = float(params["duration_s"]), params["blind_pct"] / 100
+    backend = BackendParams(estimate_error=0.0)
+    capacity = backend.capacity_units_per_s
+    peak = capacity * params["load_x"]
+    world = _World(seed, gate_factory, Limits(), backend)
+    task = world.ledger.create(10**9).task_id
+    tally: Counter[str] = Counter()
+    ids = itertools.count()
+
+    def attempt(agent: str, blind: bool, tries: int, on_promise: bool) -> None:
+        refusal = world.call(task, agent, 1, lambda outcome: None)
+        tally["promise_returns"] += on_promise
+        if refusal is None:
+            tally["promise_kept"] += on_promise
+        elif blind:  # ignores what it was told: hammers twice more, then goes away
+            if tries < 2:
+                again = world.now + world.rng.uniform(0.05, 0.25)
+                world.at(again, partial(attempt, agent, True, tries + 1, False))
+        elif refusal.retry_after_kind is RetryKind.PROMISE and refusal.retry_after_s is not None:
+            back = world.now + refusal.retry_after_s + world.late()
+            world.at(back, partial(attempt, agent, False, tries + 1, True))
+        else:
+            tally["shed"] += 1  # told the queue is too long: this client goes elsewhere
+
+    def arrive() -> None:
+        world.offered[int(world.now)] += 1
+        attempt(f"c{next(ids)}", world.rng.random() < blind_share, 0, False)
+
+    _arrivals(world, world.rng, peak, capacity / 2, duration)(arrive)
+    world.run()
+
+    measured = range(int(_WARM_UP_S), int(duration))
+    good = sum(world.completed[s] for s in measured) / len(measured) / capacity
+    offered = sum(world.offered[s] for s in measured) / len(measured) / capacity
+    limits = [world._limit_at.get(s, world.controller.limit) for s in measured]
+    checks = (
+        Check(
+            "S3",
+            f"At {params['load_x']}x the traffic the backend can handle, requests still complete "
+            "within 1 s at more than 65 % of capacity.",
+            good > 0.65,
+            f"after warm-up, {good:.0%} of capacity completed within 1 s on the backend while "
+            f"{offered:.0%} of capacity was offered",
+        ),
+        Check(
+            "I3",
+            "Every client that waits as told is let in on its return, overload or not.",
+            tally["promise_kept"] == tally["promise_returns"],
+            f"{tally['promise_kept']} of {tally['promise_returns']} returns on a promise "
+            "were admitted",
+        ),
+    )
+    summary: dict[str, Number] = {
+        "offered_pct_of_capacity": round(100 * offered, 1),
+        "completed_within_1s_pct_of_capacity": round(100 * good, 1),
+        "backend_timeouts": world.model.timeouts,
+        "max_utilization_pct": round(100 * world.model.max_utilization, 1),
+        "limit_lowest_units_per_s": round(min(limits), 1),
+        "limit_highest_units_per_s": round(max(limits), 1),
+        "requests_total": world.requests,
+        "clients_turned_away": tally["shed"],
+    }
+    baseline = _overload_unprotected(seed, peak, capacity, duration, backend)
+    return world.result("overload", seed, params, checks, summary, baseline, "No admission control")
+
+
+def _overload_unprotected(
+    seed: int, peak: float, capacity: float, duration: Seconds, backend: BackendParams
+) -> dict[str, Number]:
+    """The same arrivals sent straight to the backend, with nothing in front of it."""
+    loop = _Loop()
+    rng = random.Random(seed)
+    model = BackendModel(backend, random.Random(rng.getrandbits(64)))
+    tally: Counter[str] = Counter()
+
+    def arrive() -> None:
+        outcome = model.start(loop.now, 1)
+        measured = _WARM_UP_S <= loop.now + outcome.duration_s < duration
+        tally["offered"] += _WARM_UP_S <= loop.now < duration
+        tally["good"] += measured and outcome.status == "ok" and outcome.duration_s <= 1.0
+
+    _arrivals(loop, rng, peak, capacity / 2, duration)(arrive)
+    loop.run()
+    span = (duration - _WARM_UP_S) * capacity
+    return {
+        "offered_pct_of_capacity": round(100 * tally["offered"] / span, 1),
+        "completed_within_1s_pct_of_capacity": round(100 * tally["good"] / span, 1),
+        "backend_timeouts": model.timeouts,
+        "max_utilization_pct": round(100 * model.max_utilization, 1),
+    }
+
+
 SCENARIOS: dict[str, Scenario] = {
     "fanout": Scenario(
         "Subagents share one task budget and all start at once. Each keeps calling (1 to 10 "
@@ -395,6 +551,19 @@ SCENARIOS: dict[str, Scenario] = {
             "cost": Param(1, 1, 5, "Units per call."),
         },
         _herd,
+    ),
+    "overload": Scenario(
+        "Arrivals climb over 10 s from half of the backend's capacity to several times it, then "
+        "hold. Clients wait as told; `blind_pct` makes a share of them ignore the refusal, "
+        "retry twice within a fraction of a second and leave, which wastes the slots promised "
+        "to them. The limit is found by the feedback loop alone. "
+        "Measured after 15 s, against the same arrivals with nothing in front of the backend.",
+        {
+            "load_x": Param(3, 1, 4, "Peak arrivals, as a multiple of backend capacity."),
+            "blind_pct": Param(0, 0, 100, "Share of clients that ignore refusals (%)."),
+            "duration_s": Param(40, 20, 40, "Simulated seconds of arrivals."),
+        },
+        _overload,
     ),
 }
 

@@ -43,7 +43,7 @@ in simulated time over 200 seeds unless noted.
 |---|---|---|
 | S1 | Even with 50 subagents calling against the same 1000-unit budget at once: (a) total spend never goes over by more than one call's estimate error; (b) no reserved budget is stuck at the end; (c) when the budget is empty, the refusal says the budget is empty. | `fanout`: (a) max of `spent - budget` over the run is <= the largest single estimate error (the design gives 0, see I1); (b) `held == 0` once every call has finished; (c) every refusal after exhaustion has kind `budget_exhausted` and states budget, spent, held, remaining. |
 | S2 | If 1000 agents hit the system at the same time and are told when to come back: (a) the backend is never overloaded; (b) 100 % of the agents that wait are let in on the first try. | `herd`: (a) backend utilization never exceeds 100 % in any 1 s window and no backend call times out; (b) of agents that return inside their window, the share admitted on that first return is exactly 100 %. |
-| S3 | At 3x the traffic the backend can handle, requests still complete within 1 s at more than 65 % of capacity. | `overload`: after warm-up, units completed per second by calls that took <= 1 s on the backend is > 65 % of the backend's true capacity. Time spent waiting on a `retry_after` is not counted. |
+| S3 | At 3x the traffic the backend can handle, requests still complete within 1 s at more than 65 % of capacity. | `overload`: after warm-up, units completed per second by calls that took <= 1 s on the backend is > 65 % of the backend's true capacity. Time spent waiting on a `retry_after` is not counted. Measured with clients that wait as told **[decided 2026-12-14]**; see the no-show risk below. |
 | S4 | Handles: (a) backend brownout: never silently break a promise; may cut the traffic limit. (b) backend outage: if half the calls fail over 10 s, block traffic; reopen at the first successful check. (c) service storage going down gracefully. | `brownout`: silent refusals of waiting clients = 0, and the limit ends below the new capacity. `outage`: traffic is blocked within 10 s of the failure rate reaching 50 %, and resumes after the first successful check. (c) is deferred to Later; the policy when it comes is fail closed **[decided]**. |
 | S5 | Refusals a model can act on: kind, numbers, next steps. | Every refusal from the admission endpoint validates against one schema (I6). |
 | S6 | Hosted at a public URL; nothing to install. | Dashboard and `/docs` load in a browser; a scenario run twice with the same seed returns identical results. |
@@ -267,8 +267,9 @@ engine schedules it as an event.
 - `herd` (S2): after a warm-up under steady traffic, 1000 agents at the same instant; they wait
   as told. Run again against a baseline
   limiter (plain token bucket, bare 429 with a `Retry-After` hint) for comparison.
-- `overload` (S3): sustained arrivals at 3x backend capacity, a mix of waiting and blind
-  clients; measured after warm-up.
+- `overload` (S3): arrivals climb over 10 s to 3x backend capacity and hold; clients wait as
+  told **[decided]**; measured from 15 s. `blind_pct` is a knob that makes a share of clients
+  ignore refusals. Run again with nothing in front of the backend for comparison.
 - `brownout` and `outage` (S4): capacity drops mid-run; the backend fails, then recovers.
 
 Each run returns a timeline, summary numbers, and the criteria and invariant checks with pass
@@ -318,7 +319,7 @@ simulated backend's parameters or reset the demo.
 - Tests: determinism (I7); fault injection for hang, timeout, disconnect and backend error;
   one test that a deliberately broken core makes the checker fail.
 
-Order **[decided 2026-12-14, at 2 h 25 m of 5 h]**: 5A, 4A, 4B, 5B. Slices 4 and 5 are each
+Order **[decided 2026-12-14]**: 5A, 4A, 4B, 4C, 4D, 5B. Slices 4 and 5 are each
 split so that something a reviewer can open exists early and the outage work comes last.
 
 ### Slice 5A: thin dashboard
@@ -329,19 +330,30 @@ split so that something a reviewer can open exists early and the outage work com
 - Acceptance: a reviewer can see S1, S2 and S5 demonstrated without leaving the browser.
 - Tests: the page responds; manual browser check of the deployed URL.
 
-### Slice 4A: feedback loop, overload and brownout (S3, S4a)
+### Slice 4A: feedback loop and overload (S3)
 
-- Scope: the feedback loop, rescheduling on a cut (`capacity_reduced`), the `overload` and
-  `brownout` scenarios, and the main degradation chart on the dashboard.
-- Acceptance: S3 and S4 (a) pass over 200 seeds; S2 still passes with the loop running.
-- Tests: loop and rescheduling unit tests; I4 tests.
+- Scope: the feedback loop, a limit the gate can change, the `overload` scenario, and the main
+  degradation chart on the dashboard. No rescheduling yet: until 4B, promises made before a
+  second cut keep their times.
+- Acceptance: S3 passes over 200 seeds; S2 still passes with the loop running.
+- Tests: loop unit tests; the limit change in the gate and in the live service.
 
-### Slice 4B: outage and caps (S4b)
+### Slice 4B: brownout (S4a)
 
-- Scope: the outage block and health check, the `outage` scenario, `DELETE /v1/tasks/{id}`,
-  caps and eviction.
+- Scope: rescheduling on a cut (`capacity_reduced`) and the `brownout` scenario.
+- Acceptance: S4 (a) passes over 200 seeds.
+- Tests: rescheduling unit tests; I4 tests.
+
+### Slice 4C: outage (S4b)
+
+- Scope: the outage block and health check, and the `outage` scenario.
 - Acceptance: S4 (b) passes over 200 seeds.
-- Tests: outage open and reopen; I8 tests at each cap.
+- Tests: outage open and reopen.
+
+### Slice 4D: caps
+
+- Scope: `DELETE /v1/tasks/{id}`, caps and eviction.
+- Tests: I8 tests at each cap.
 
 ### Slice 5B: live controls
 
@@ -357,6 +369,9 @@ split so that something a reviewer can open exists early and the outage work com
   expand on it.
 - Let the last call straddle the budget, so no remainder is stranded: when stranded remainders
   show up in `fanout` or the owner asks.
+- Give repeat no-show agents a hint instead of a promise. An agent that was promised a slot
+  and never came back wasted that slot's share of the limit; after it has done so more than
+  once, answer it with `retry_after_kind: hint` and reserve nothing until it redeems one.
 - Top up a running call instead of cancelling it at its hold: when `estimate_exceeded` wastes
   a visible share of work in the scenarios.
 - Wait tool **[decided: deferred, not in slice 3]**. A separate endpoint,
@@ -391,6 +406,15 @@ split so that something a reviewer can open exists early and the outage work com
 - **Late redemptions.** Promises redeemed late in their window arrive on top of the current
   slots, so the backend can briefly see more than the limit. The 15 s window makes this larger
   than at 5 s, and a no-show holds its budget 10 s longer; `herd` and `overload` measure it.
+- **No-show promises waste capacity** (found in 4A). A client that ignores its refusal still
+  holds a slot, and nothing gives that share of the limit back; the loop regains it only at
+  1 unit/s. In `overload` at 3x capacity, units completed within 1 s were 70 to 74 % of
+  capacity with clients that wait, 63 to 66 % with 20 % blind clients and 59 to 74 % with
+  50 %, so S3 is claimed for waiting clients only. Modelling blind clients as
+  exponential-backoff retriers was worse (48 to 56 %, with backend timeouts) because their
+  late returns bunch up. The promise window made no difference (5 s and 15 s were identical).
+  Not built: returning an expired slot's units to the immediate lane (it would change I5),
+  and the hint-for-repeat-no-shows idea in Later.
 - **Promise window against imprecise waiters.** In the A4 spike, half the agents returned later
   than the 5 s window because their own tooling added delay, lost the promise and queued
   again. The window is now 15 s, which would have covered every miss in that spike (the

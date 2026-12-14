@@ -63,6 +63,10 @@ class Ledger:
         self._tasks[task_id] = _Task(budget)
         return self.snapshot(task_id)
 
+    def require(self, task_id: str) -> None:
+        """Raise TaskNotFound unless the task exists."""
+        self._task(task_id)
+
     def snapshot(self, task_id: str) -> TaskSnapshot:
         task = self._task(task_id)
         return TaskSnapshot(task_id, task.budget, task.spent, task.held, dict(task.spent_by_agent))

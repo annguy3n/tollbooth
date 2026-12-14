@@ -254,3 +254,34 @@ def test_promises_are_kept_and_the_limit_is_never_handed_out_twice(seed: int) ->
 def test_nonsense_limits_are_rejected(kwargs: dict[str, float]) -> None:
     with pytest.raises(ValueError, match="must be"):
         Limits(**kwargs)
+
+
+def test_a_new_limit_applies_to_new_promises_and_breaks_no_existing_one() -> None:
+    """I5: promises are quoted at 0.7 x the limit, so one cut leaves them intact."""
+    gate, _, task = _gate()
+    gate.decide(0.0, task, "a", 2)
+    before = _refused(gate.decide(0.0, task, "b", 7))
+
+    gate.set_limit(0.0, 5.0)
+    after = _refused(gate.decide(0.0, task, "c", 7))
+
+    assert gate.limit == 5.0
+    assert before.retry_after_s == pytest.approx(1.0)
+    assert after.retry_after_s == pytest.approx(1.0 + 7 / 3.5)  # behind b, at 0.7 x 5 units/s
+    assert after.numbers["limit_units_per_s"] == 5.0
+    assert isinstance(gate.decide(1.0, task, "b", 7), Hold)
+
+
+def test_expired_promises_are_swept_in_any_order_of_expiry() -> None:
+    gate, ledger, task = _gate()
+    gate.decide(0.0, task, "a", 2)
+    for agent in ("b", "c", "d"):
+        gate.decide(0.0, task, agent, 7)  # slots end at 1, 2 and 3 s; windows close 5 s later
+    assert isinstance(gate.decide(2.0, task, "c", 7), Hold)  # c redeems; b and d never return
+
+    gate.sweep(6.5)
+    assert ledger.snapshot(task).held == 2 + 7 + 7  # a and c running, d still promised
+    gate.sweep(8.5)
+    assert ledger.snapshot(task).held == 2 + 7
+    late = _refused(gate.decide(8.5, task, "b", 7))
+    assert late.lost_promise is LostPromise.EXPIRED

@@ -8,11 +8,13 @@
   :root {
     --plane: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --rule: #e4e4e4;
     --series: #257de0; --series-muted: #84b9f3; --good: #008a17; --critical: #dc3c3d;
+    --series-2: #f47230; --series-3: #00b894;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --plane: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --rule: #333333;
       --series: #338ced; --series-muted: #1757ac; --good: #0aac23; --critical: #eb6263;
+      --series-2: #e76624; --series-3: #00a888;
     }
   }
   * { box-sizing: border-box; }
@@ -51,6 +53,10 @@
   .chart { position: relative; }
   .tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--surface);
     padding: 4px 8px; border-radius: 4px; font-size: 12px; white-space: nowrap; display: none; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; margin: 6px 0; }
+  .legend i { display: inline-block; width: 14px; height: 0; border-top: 3px solid; margin-right: 6px;
+    vertical-align: middle; }
+  .tip div { display: flex; justify-content: space-between; gap: 12px; }
   details summary { cursor: pointer; color: var(--ink2); font-size: 13px; margin-top: 8px; }
   #error { color: var(--critical); }
   [hidden] { display: none !important; }
@@ -93,14 +99,17 @@
 
     <section>
       <h2>What happened, second by second</h2>
-      <p class="note">Simulated time. Hover a bar for its value.</p>
-      <div class="grid2">
-        <div><h3>Units admitted per second</h3><div class="chart" id="chart-admitted"></div></div>
-        <div><h3>Calls refused per second</h3><div class="chart" id="chart-refused"></div></div>
-      </div>
+      <p class="note">Simulated time. Hover a chart for its values.</p>
+      <h3>Units per second: what was asked for, what was let in, what the backend finished</h3>
+      <div class="legend" id="legend-flow"></div>
+      <div class="chart" id="chart-flow"></div>
+      <h3>Calls refused per second</h3>
+      <div class="chart" id="chart-refused" style="max-width:520px"></div>
       <details><summary>Show as a table</summary>
-        <table><thead><tr><th class="num">Second</th><th class="num">Units admitted</th>
-          <th class="num">Calls refused</th></tr></thead><tbody id="timeline"></tbody></table>
+        <table><thead><tr><th class="num">Second</th><th class="num">Offered</th>
+          <th class="num">Admitted</th><th class="num">Completed within 1 s</th>
+          <th class="num">Limit</th><th class="num">Calls refused</th></tr></thead>
+          <tbody id="timeline"></tbody></table>
       </details>
     </section>
 
@@ -199,6 +208,55 @@ function barChart(host, values, unit) {
   host.replaceChildren(svg, tip);
 }
 
+function lineChart(host, legend, series) {
+  const W = 960, H = 280, L = 44, R = 12, T = 12, B = 26;
+  const n = series[0].values.length;
+  const top = Math.max(1, ...series.flatMap((s) => s.values));
+  const x = (i) => L + (n === 1 ? 0 : (i * (W - L - R)) / (n - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
+    "aria-label": `Units per second over ${n} simulated seconds: ${series.map((s) => s.name).join(", ")}` });
+  for (const tick of [0, top / 2, top]) {
+    svg.append(
+      el("line", { svg: 1, x1: L, x2: W - R, y1: y(tick), y2: y(tick), stroke: "var(--rule)" }),
+      el("text", { svg: 1, x: L - 6, y: y(tick) + 4, "text-anchor": "end", text: fmt(Math.round(tick)) }));
+  }
+  const every = Math.max(1, Math.ceil(n / 10));
+  for (let i = 0; i < n; i += every) {
+    svg.append(el("text", { svg: 1, x: x(i), y: H - 8, "text-anchor": "middle", text: `${i} s` }));
+  }
+  for (const s of series) {
+    svg.append(el("polyline", { svg: 1, fill: "none", stroke: s.color, "stroke-width": 2,
+      "stroke-linejoin": "round", "stroke-dasharray": s.dash || "",
+      points: s.values.map((v, i) => `${x(i)},${y(v)}`).join(" ") }));
+  }
+  const cross = el("line", { svg: 1, y1: T, y2: H - B, stroke: "var(--ink2)", visibility: "hidden" });
+  const hit = el("rect", { svg: 1, x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent" });
+  const tip = el("div", { class: "tip" });
+  hit.addEventListener("mousemove", (event) => {
+    const box = svg.getBoundingClientRect();
+    const px = ((event.clientX - box.left) / box.width) * W;
+    const i = Math.max(0, Math.min(n - 1, Math.round(((px - L) / (W - L - R)) * (n - 1))));
+    cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i));
+    cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", {}, el("b", { text: `second ${i}` })),
+      ...series.map((s) => el("div", {}, el("span", { text: s.name }), el("span", { text: fmt(s.values[i]) }))));
+    tip.style.display = "block";
+    tip.style.top = "0";
+    if (x(i) > W / 2) { tip.style.left = "auto"; tip.style.right = `${100 - (x(i) / W) * 100 + 2}%`; }
+    else { tip.style.right = "auto"; tip.style.left = `${(x(i) / W) * 100 + 2}%`; }
+  });
+  hit.addEventListener("mouseleave", () => {
+    cross.setAttribute("visibility", "hidden");
+    tip.style.display = "none";
+  });
+  svg.append(cross, hit);
+  host.replaceChildren(svg, tip);
+  legend.replaceChildren(...series.map((s) => el("span", {},
+    el("i", { style: `border-top-color:${s.color};border-top-style:${s.dash ? "dashed" : "solid"}` }),
+    document.createTextNode(s.name))));
+}
+
 function render(result) {
   $("checks").replaceChildren(...result.checks.map((c) => el("tr", {},
     el("td", { text: c.id }), el("td", { text: c.claim }),
@@ -206,22 +264,29 @@ function render(result) {
     el("td", { text: c.observed }))));
 
   const base = result.baseline;
-  $("numbers-title").textContent = base ? "Tollbooth against a plain rate limiter" : "Numbers";
-  $("numbers-note").textContent = base
-    ? "The plain limiter has the same limit and burst, but its Retry-After is only a hint: nothing is reserved for the caller."
-    : "";
+  $("numbers-title").textContent = base ? `Tollbooth against: ${result.baseline_name.toLowerCase()}` : "Numbers";
+  $("numbers-note").textContent = base ? "The same arrivals, from the same seed, run both ways." : "";
   $("numbers-head").replaceChildren(el("tr", {}, el("th", { text: "Measure" }),
     el("th", { class: "num", text: base ? "Tollbooth" : "Value" }),
-    ...(base ? [el("th", { class: "num", text: "Plain limiter" })] : [])));
+    ...(base ? [el("th", { class: "num", text: result.baseline_name })] : [])));
   $("numbers").replaceChildren(...Object.entries(result.summary).map(([key, value]) => el("tr", {},
     el("td", { text: pretty(key) }), el("td", { class: "num", text: fmt(value) }),
     ...(base ? [el("td", { class: "num", text: key in base ? fmt(base[key]) : "" })] : []))));
 
-  barChart($("chart-admitted"), result.timeline.map((b) => b.admitted_units), "units admitted");
+  const column = (key) => result.timeline.map((b) => b[key]);
+  // Colour follows the series, whichever of them a scenario has.
+  const flow = [
+    { name: "Offered by new arrivals", values: column("offered_units"), color: "var(--series-2)" },
+    { name: "Admitted", values: column("admitted_units"), color: "var(--series-3)" },
+    { name: "Completed within 1 s on the backend", values: column("completed_units"), color: "var(--series)" },
+    { name: "Limit set by the feedback loop", values: column("limit_units_per_s"), color: "var(--ink2)", dash: "5 4" },
+  ].filter((s) => s.values.some((v) => v > 0));
+  lineChart($("chart-flow"), $("legend-flow"), flow);
   barChart($("chart-refused"), result.timeline.map((b) => b.refused_calls), "calls refused");
   $("timeline").replaceChildren(...result.timeline.map((b) => el("tr", {},
-    el("td", { class: "num", text: b.t }), el("td", { class: "num", text: fmt(b.admitted_units) }),
-    el("td", { class: "num", text: fmt(b.refused_calls) }))));
+    el("td", { class: "num", text: b.t }), el("td", { class: "num", text: fmt(b.offered_units) }),
+    el("td", { class: "num", text: fmt(b.admitted_units) }), el("td", { class: "num", text: fmt(b.completed_units) }),
+    el("td", { class: "num", text: fmt(b.limit_units_per_s) }), el("td", { class: "num", text: fmt(b.refused_calls) }))));
 
   $("kinds").replaceChildren(...Object.entries(result.refusals_by_kind).map(([kind, count]) =>
     el("tr", {}, el("td", { text: kind }), el("td", { class: "num", text: fmt(count) }))));

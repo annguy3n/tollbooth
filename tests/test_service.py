@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from fake_clock import FakeClock
 
 from tollbooth.backend import Ran
@@ -178,3 +179,31 @@ async def test_a_call_that_uses_less_than_its_estimate_is_refunded_the_rest() ->
     assert isinstance(admitted, Admitted)
     assert admitted.consumed == 28
     assert ledger.snapshot(task_id).remaining == 72
+
+
+class SlowBackend:
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+
+    async def run(self, cost: int) -> Ran:
+        await self.clock.sleep(0.5)
+        return Ran(cost)
+
+
+async def test_slow_backend_calls_make_the_service_cut_its_limit() -> None:
+    clock, ledger = FakeClock(), Ledger()
+    limits = Limits(limit_units_per_s=100.0, burst_units=100.0)
+    admission = Admission(ledger, SlowBackend(clock), clock, limits=limits)
+    task_id = ledger.create(budget=1000).task_id
+
+    async with asyncio.TaskGroup() as tg:
+        for i in range(20):
+            tg.create_task(admission.call(task_id, f"a{i}", 1))
+        await clock.advance(1.2)  # every call took 0.5 s, far over the 220 ms target
+    assert admission.limit == 100.0  # nothing is decided until the next call arrives
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(admission.call(task_id, "later", 1))
+        await clock.advance(0.6)
+
+    assert admission.limit == pytest.approx(70.0)

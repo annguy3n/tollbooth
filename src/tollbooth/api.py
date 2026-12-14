@@ -46,6 +46,9 @@ Admission control that agents can reason about.
 * **A simulated backend.** Admitted calls run on a modelled database: 100 units/s of capacity,
   latency that climbs as it fills, and estimates that are sometimes too low (the call is then
   stopped at its estimate: `estimate_exceeded`).
+* **A feedback loop.** The service is never told the backend's capacity. Once a second it looks
+  at the latency of the calls it made: p99 above target cuts the limit to 0.7x, otherwise the
+  limit grows by 1 unit/s.
 * **Scenarios.** `POST /v1/scenarios/{name}/run` replays a stress case in simulated time from a
   seed and checks the design's success criteria. The same seed always gives the same result.
 
@@ -138,6 +141,9 @@ class BucketOut(BaseModel):
     t: float = Field(description="Start of this simulated second.")
     admitted_units: int
     refused_calls: int
+    offered_units: int = Field(description="Asked for by new arrivals in this second.")
+    completed_units: int = Field(description="Finished within 1 s on the backend.")
+    limit_units_per_s: float = Field(description="The feedback loop's limit in this second.")
 
 
 class ScenarioOut(BaseModel):
@@ -150,8 +156,9 @@ class ScenarioOut(BaseModel):
     timeline: list[BucketOut]
     samples: list[RefusalOut] = Field(description="The first refusal of each kind seen.")
     baseline: dict[str, float] | None = Field(
-        description="The same run against a plain rate limiter, where the scenario has one."
+        description="The same run against something simpler, where the scenario has one."
     )
+    baseline_name: str = Field(description="What the baseline is; empty when there is none.")
 
 
 class NotFoundOut(BaseModel):
@@ -315,6 +322,7 @@ def create_app(
                 "timeline": [asdict(bucket) for bucket in result.timeline],
                 "samples": [_refusal_payload(refusal) for refusal in result.samples],
                 "baseline": result.baseline,
+                "baseline_name": result.baseline_name,
             }
         )
 

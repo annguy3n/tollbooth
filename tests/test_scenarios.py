@@ -1,3 +1,5 @@
+import itertools
+
 import pytest
 
 from tollbooth.gate import Gate
@@ -5,16 +7,18 @@ from tollbooth.ledger import Hold
 from tollbooth.refusals import Refusal, overloaded
 from tollbooth.scenarios import SCENARIOS, ScenarioResult, run_scenario
 
+FAST, REST = range(10), range(10, 200)  # the gate runs FAST; `pytest -m slow` runs the REST
+
 
 def _failed(result: ScenarioResult) -> list[str]:
     return [f"{c.id}: {c.observed}" for c in result.checks if not c.passed]
 
 
 def test_the_scenarios_for_this_slice_exist() -> None:
-    assert {"fanout", "herd"} <= set(SCENARIOS)
+    assert {"fanout", "herd", "overload"} <= set(SCENARIOS)
 
 
-@pytest.mark.parametrize("seed", range(200))
+@pytest.mark.parametrize("seed", FAST)
 def test_fanout_holds_the_budget_criteria(seed: int) -> None:
     """S1: 50 subagents against one 1000-unit budget at once."""
     result = run_scenario("fanout", seed)
@@ -27,7 +31,7 @@ def test_fanout_holds_the_budget_criteria(seed: int) -> None:
     assert result.refusals_by_kind.get("budget_exhausted", 0) >= 50  # every agent is told
 
 
-@pytest.mark.parametrize("seed", range(200))
+@pytest.mark.parametrize("seed", FAST)
 def test_herd_keeps_every_promise_without_overloading_the_backend(seed: int) -> None:
     """S2: 1000 agents at the same instant, at a fixed limit."""
     result = run_scenario("herd", seed)
@@ -66,7 +70,7 @@ def test_the_largest_allowed_run_is_cut_short_instead_of_running_long() -> None:
     biggest = run_scenario("herd", 1, {"agents": 2000, "cost": 5})
 
     assert biggest.summary["stopped_early"] == 1
-    assert biggest.summary["requests_total"] <= 30_000
+    assert biggest.summary["requests_total"] <= 60_000
     assert run_scenario("herd", 1).summary["stopped_early"] == 0
     assert run_scenario("fanout", 1).summary["stopped_early"] == 0
 
@@ -112,3 +116,49 @@ def test_bad_scenario_requests_are_rejected(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         run_scenario(name, 1, params)
+
+
+@pytest.mark.parametrize("seed", FAST)
+def test_overload_keeps_the_backend_useful_at_three_times_capacity(seed: int) -> None:
+    """S3: at 3x load, more than 65 % of capacity still completes within 1 s on the backend."""
+    result = run_scenario("overload", seed)
+
+    assert _failed(result) == []
+    assert {"S3", "I3"} <= {c.id for c in result.checks}
+    assert result.summary["stopped_early"] == 0
+    assert result.summary["completed_within_1s_pct_of_capacity"] > 65.0
+    assert result.summary["offered_pct_of_capacity"] > 270.0  # it really was about 3x
+
+
+def test_overload_shows_the_loop_moving_the_limit_and_the_unprotected_collapse() -> None:
+    result = run_scenario("overload", 3)
+
+    limits = [b.limit_units_per_s for b in result.timeline]
+    assert max(limits) > 80.0  # it climbed from its starting value under load
+    assert any(later < 0.75 * earlier for earlier, later in itertools.pairwise(limits))  # and cut
+    assert max(b.offered_units for b in result.timeline) > 250
+    assert sum(b.completed_units for b in result.timeline) > 0
+    assert {"overloaded", "rate_limited"} <= set(result.refusals_by_kind)
+    assert result.baseline is not None and result.baseline_name
+    assert result.baseline["completed_within_1s_pct_of_capacity"] < 20.0
+    assert run_scenario("overload", 3) == result
+
+
+def test_clients_that_ignore_refusals_cost_capacity_but_break_no_promise() -> None:
+    """A known limit, kept visible: a no-show's slot is wasted, so throughput drops."""
+    blind = run_scenario("overload", 1, {"blind_pct": 50})
+    waiting = run_scenario("overload", 1)
+
+    key = "completed_within_1s_pct_of_capacity"
+    assert 45.0 < blind.summary[key] < waiting.summary[key]
+    assert "too_early" in blind.refusals_by_kind
+    assert next(c for c in blind.checks if c.id == "I3").passed
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("seed", REST)
+def test_all_criteria_hold_over_the_remaining_seeds(seed: int) -> None:
+    """With the FAST seeds above, the 200 seeds the design's acceptance asks for."""
+    test_fanout_holds_the_budget_criteria(seed)
+    test_herd_keeps_every_promise_without_overloading_the_backend(seed)
+    test_overload_keeps_the_backend_useful_at_three_times_capacity(seed)
