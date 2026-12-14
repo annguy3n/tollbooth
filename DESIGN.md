@@ -327,8 +327,9 @@ split so that something a reviewer can open exists early and the outage work com
 ### Slice 5A: thin dashboard
 
 - Scope: one static page at `/`, no build step: a scenario runner with the criteria table, the
-  comparison with the plain limiter, per-second charts and sample refusals; a try-it panel
-  showing raw responses from the live service.
+  comparison with the plain limiter, per-second charts and sample refusals. The try-it panel
+  for the live service was built, then removed **[decided 2026-12-14: out of scope]**: next to
+  the scenarios it confused more than it showed. The live API is still reachable from `/docs`.
 - Acceptance: a reviewer can see S1, S2 and S5 demonstrated without leaving the browser.
 - Tests: the page responds; manual browser check of the deployed URL.
 
@@ -380,7 +381,11 @@ split so that something a reviewer can open exists early and the outage work com
 - Not built: `DELETE /v1/tasks/{id}`.
 - Tests: I8 tests at each cap.
 
-### Slice 5B: live controls
+### Slice 5B: live controls — out of scope **[decided 2026-12-14]**
+
+Not built. Trying the live service from the dashboard is out of scope for the prototype: the
+dashboard shows scenarios only, and S1 to S4 are demonstrated there in simulated time. What
+follows is the scope as it was planned.
 
 - Scope: `GET/PUT /v1/backend` and, on the dashboard, live state (limit, bucket level,
   promises, task ledgers per agent) and backend controls. Final deploy.

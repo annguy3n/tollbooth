@@ -141,22 +141,6 @@
       </details>
     </section>
   </div>
-
-  <section>
-    <h2>Try the live service</h2>
-    <p class="note">Create a task with a budget, then send calls under it. Calls run on the
-      simulated backend. Send a cost above 5 to get a promise; spend the budget to see
-      <code>budget_exhausted</code>.</p>
-    <div class="row">
-      <label>Budget (units) <input id="budget" type="number" min="1" value="50"></label>
-      <button id="new-task">Create task</button>
-      <label>Agent <input id="agent" value="worker-1" size="10"></label>
-      <label>Cost (units) <input id="cost" type="number" min="1" value="8"></label>
-      <button id="call" disabled>Send call</button>
-    </div>
-    <p class="note" id="live-status" style="margin-top:10px">No task yet.</p>
-    <pre id="live-out" hidden></pre>
-  </section>
 </main>
 <script>
 "use strict";
@@ -406,34 +390,6 @@ async function run() {
     $("run").disabled = false;
   }
 }
-
-let taskId = null;
-function showLive(status, body) {
-  if (body.task) body = { ...body };
-  $("live-out").textContent = `HTTP ${status}\n${JSON.stringify(body, null, 2)}`;
-  $("live-out").hidden = false;
-}
-async function refreshTask() {
-  const { body } = await api("GET", `/v1/tasks/${taskId}`);
-  $("live-status").textContent =
-    `Task ${taskId}: ${body.spent} spent, ${body.held} reserved, ${body.remaining} of ${body.budget} units remaining.`;
-}
-$("new-task").addEventListener("click", async () => {
-  const { status, body } = await api("POST", "/v1/tasks", { budget: Number($("budget").value) });
-  showLive(status, body);
-  if (status === 201) { taskId = body.task_id; $("call").disabled = false; await refreshTask(); }
-});
-$("call").addEventListener("click", async () => {
-  $("call").disabled = true;
-  try {
-    const { status, body } = await api("POST", `/v1/tasks/${taskId}/calls`,
-      { agent_id: $("agent").value, cost: Number($("cost").value) });
-    showLive(status, body);
-    await refreshTask();
-  } finally {
-    $("call").disabled = false;
-  }
-});
 
 $("run").addEventListener("click", run);
 (async () => {
