@@ -84,6 +84,22 @@ def test_results_carry_a_timeline_and_sample_refusals() -> None:
     assert {r.kind.value for r in result.samples} >= {"rate_limited", "budget_exhausted"}
 
 
+def test_fanout_timeline_carries_the_budget_ledger_second_by_second() -> None:
+    result = run_scenario("fanout", 5)
+
+    spent = [b.spent_units for b in result.timeline]
+    assert None not in spent and spent == sorted(spent, key=lambda v: v or 0)  # only ever grows
+    for bucket in result.timeline:
+        assert bucket.spent_units is not None and bucket.held_units is not None
+        assert bucket.spent_units + bucket.held_units + (bucket.remaining_units or 0) == 1000
+    last = result.timeline[-1]
+    assert (last.spent_units, last.held_units) == (result.summary["spent_units"], 0)
+    assert result.timeline[0].held_units  # budget is reserved from the first second
+    assert (
+        run_scenario("herd", 5, {"agents": 50}).timeline[0].spent_units is None
+    )  # no budget story
+
+
 class _PromiseBreakingGate(Gate):
     """A deliberately broken core: it refuses callers who come back on their promise."""
 

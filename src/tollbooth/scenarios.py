@@ -48,6 +48,10 @@ class Bucket:
     offered_units: int  # asked for by new arrivals (scenarios with an arrival stream)
     completed_units: int  # finished within 1 s on the backend
     limit_units_per_s: float  # the feedback loop's limit during this second
+    # The tracked task's ledger at the end of this second; None unless the scenario tracks one.
+    spent_units: int | None = None
+    held_units: int | None = None
+    remaining_units: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -115,6 +119,8 @@ class _World(_Loop):
         self.offered: Counter[int] = Counter()
         self.completed: Counter[int] = Counter()
         self._limit_at: dict[int, float] = {}
+        self.budget_task: str | None = None  # set by a scenario whose story is one task's budget
+        self._ledger_at: dict[int, tuple[int, int, int]] = {}  # at the start of each second
         self.at(0.0, self._tick)
         self.requests = 0
         self.admissions: list[tuple[Seconds, int]] = []
@@ -131,6 +137,8 @@ class _World(_Loop):
         if limit != self.gate.limit:
             self.gate.set_limit(self.now, limit)
         self._limit_at[int(self.now)] = limit
+        if self.budget_task is not None:
+            self._ledger_at[int(self.now)] = self._budget()
         if self._events:
             self.at(self.now + 1.0, self._tick)
 
@@ -161,6 +169,11 @@ class _World(_Loop):
         self.at(self.now + outcome.duration_s, finish)
         return None
 
+    def _budget(self) -> tuple[int, int, int]:
+        assert self.budget_task is not None
+        task = self.ledger.snapshot(self.budget_task)
+        return task.spent, task.held, task.remaining
+
     def _record(self, refusal: Refusal) -> None:
         self.refusals[refusal.kind.value] += 1
         self.samples.setdefault(refusal.kind, refusal)
@@ -183,9 +196,11 @@ class _World(_Loop):
             admitted[int(when)] += cost
         last = max([0, *admitted, *self._refused_at, *self.offered, *self.completed])
         limit = self.controller.limit
+        final = (None, None, None) if self.budget_task is None else self._budget()
         buckets = []
         for s in range(last + 1):
             limit = self._limit_at.get(s, limit)
+            ledger = final if self.budget_task is None else self._ledger_at.get(s + 1, final)
             buckets.append(
                 Bucket(
                     float(s),
@@ -194,6 +209,7 @@ class _World(_Loop):
                     self.offered[s],
                     self.completed[s],
                     round(limit, 1),
+                    *ledger,
                 )
             )
         return tuple(buckets)
@@ -229,7 +245,7 @@ def _pct(part: int, whole: int) -> float:
 def _fanout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> ScenarioResult:
     agents, budget = params["agents"], params["budget"]
     world = _World(seed, gate_factory, Limits(), BackendParams(estimate_error=0.3))
-    task = world.ledger.create(budget).task_id
+    task = world.budget_task = world.ledger.create(budget).task_id
     tally: Counter[str] = Counter()
     told: set[str] = set()
     peak = -budget  # the most `spent + held` ever exceeded the budget by

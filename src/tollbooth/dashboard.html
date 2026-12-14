@@ -100,16 +100,18 @@
     <section>
       <h2>What happened, second by second</h2>
       <p class="note">Simulated time. Hover a chart for its values.</p>
+      <div id="budget-block">
+        <h3>The task's budget: spent, reserved and remaining, in units</h3>
+        <div class="legend" id="legend-budget"></div>
+        <div class="chart" id="chart-budget"></div>
+      </div>
       <h3>Units per second: what was asked for, what was let in, what the backend finished</h3>
       <div class="legend" id="legend-flow"></div>
       <div class="chart" id="chart-flow"></div>
       <h3>Calls refused per second</h3>
       <div class="chart" id="chart-refused" style="max-width:520px"></div>
       <details><summary>Show as a table</summary>
-        <table><thead><tr><th class="num">Second</th><th class="num">Offered</th>
-          <th class="num">Admitted</th><th class="num">Completed within 1 s</th>
-          <th class="num">Limit</th><th class="num">Calls refused</th></tr></thead>
-          <tbody id="timeline"></tbody></table>
+        <table><thead id="timeline-head"></thead><tbody id="timeline"></tbody></table>
       </details>
     </section>
 
@@ -279,14 +281,30 @@ function render(result) {
     { name: "Offered by new arrivals", values: column("offered_units"), color: "var(--series-2)" },
     { name: "Admitted", values: column("admitted_units"), color: "var(--series-3)" },
     { name: "Completed within 1 s on the backend", values: column("completed_units"), color: "var(--series)" },
-    { name: "Limit set by the feedback loop", values: column("limit_units_per_s"), color: "var(--ink2)", dash: "5 4" },
-  ].filter((s) => s.values.some((v) => v > 0));
-  lineChart($("chart-flow"), $("legend-flow"), flow);
+    { name: "Limit set by the feedback loop", values: column("limit_units_per_s"), color: "var(--ink2)", dash: "5 4", budget: false },
+  ];
+  // A scenario about one task's budget shows the ledger; the others show offered load and the limit.
+  const budget = result.timeline[0].spent_units !== null;
+  lineChart($("chart-flow"), $("legend-flow"),
+    flow.filter((s) => s.values.some((v) => v > 0) && !(budget && s.budget === false)));
+  $("budget-block").hidden = !budget;
+  if (budget) {
+    lineChart($("chart-budget"), $("legend-budget"), [
+      { name: "Spent", values: column("spent_units"), color: "var(--series)" },
+      { name: "Reserved by promises and calls in flight", values: column("held_units"), color: "var(--series-2)" },
+      { name: "Remaining", values: column("remaining_units"), color: "var(--series-3)" },
+    ]);
+  }
+  const columns = [["Second", "t"], ["Admitted", "admitted_units"], ["Completed within 1 s", "completed_units"],
+    ...(budget
+      ? [["Spent", "spent_units"], ["Reserved", "held_units"], ["Remaining", "remaining_units"]]
+      : [["Offered", "offered_units"], ["Limit", "limit_units_per_s"]]),
+    ["Calls refused", "refused_calls"]];
+  $("timeline-head").replaceChildren(el("tr", {},
+    ...columns.map(([title]) => el("th", { class: "num", text: title }))));
   barChart($("chart-refused"), result.timeline.map((b) => b.refused_calls), "calls refused");
   $("timeline").replaceChildren(...result.timeline.map((b) => el("tr", {},
-    el("td", { class: "num", text: b.t }), el("td", { class: "num", text: fmt(b.offered_units) }),
-    el("td", { class: "num", text: fmt(b.admitted_units) }), el("td", { class: "num", text: fmt(b.completed_units) }),
-    el("td", { class: "num", text: fmt(b.limit_units_per_s) }), el("td", { class: "num", text: fmt(b.refused_calls) }))));
+    ...columns.map(([, key]) => el("td", { class: "num", text: fmt(b[key]) })))));
 
   $("kinds").replaceChildren(...Object.entries(result.refusals_by_kind).map(([kind, count]) =>
     el("tr", {}, el("td", { text: kind }), el("td", { class: "num", text: fmt(count) }))));

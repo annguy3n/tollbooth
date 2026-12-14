@@ -145,6 +145,12 @@ class BucketOut(BaseModel):
     offered_units: int = Field(description="Asked for by new arrivals in this second.")
     completed_units: int = Field(description="Finished within 1 s on the backend.")
     limit_units_per_s: float = Field(description="The feedback loop's limit in this second.")
+    spent_units: int | None = Field(
+        description="The task's budget spent by the end of this second; null unless the "
+        "scenario is about one task's budget."
+    )
+    held_units: int | None = Field(description="Reserved by promises and calls in flight.")
+    remaining_units: int | None = Field(description="Budget neither spent nor reserved.")
 
 
 class ScenarioOut(BaseModel):
