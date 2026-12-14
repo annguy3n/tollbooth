@@ -86,6 +86,7 @@ class Gate:
         self._refilled_at: Seconds | None = None
         self._slots: list[_Slot] = []
         self._promises: dict[_Key, _Promise] = {}
+        self._next_expiry = math.inf  # never later than the earliest live promise's expiry
         self._lost: dict[_Key, _Lost] = {}
 
     def decide(self, now: Seconds, task_id: str, agent_id: str, cost: int) -> Hold | Refusal:
@@ -130,6 +131,7 @@ class Gate:
         slot = _Slot(start, end, cost)
         self._slots.append(slot)
         self._promises[key] = _Promise(cost, end, end + limits.promise_window_s, hold, slot)
+        self._next_expiry = min(self._next_expiry, end + limits.promise_window_s)
         return rate_limited(
             cost,
             wait,
@@ -170,9 +172,13 @@ class Gate:
 
     def sweep(self, now: Seconds) -> None:
         """Expire promises whose window has closed, releasing their budget holds."""
-        for key, promise in list(self._promises.items()):
-            if promise.expires_at < now - _EPS:
-                self._drop(key, promise, now, LostPromise.EXPIRED)
+        if self._next_expiry < now - _EPS:  # otherwise nothing can have expired: skip the scan
+            for key, promise in list(self._promises.items()):
+                if promise.expires_at < now - _EPS:
+                    self._drop(key, promise, now, LostPromise.EXPIRED)
+            self._next_expiry = min(
+                (promise.expires_at for promise in self._promises.values()), default=math.inf
+            )
         for key, lost in list(self._lost.items()):
             if now - lost.noted_at > _NOTE_TTL:
                 del self._lost[key]
@@ -180,12 +186,12 @@ class Gate:
     def _refill(self, now: Seconds) -> None:
         last = now if self._refilled_at is None else self._refilled_at
         if now > last:
-            promised = sum(
-                slot.cost
-                * max(0.0, min(now, slot.end) - max(last, slot.start))
-                / (slot.end - slot.start)
-                for slot in self._slots
-            )
+            promised = 0.0
+            for slot in self._slots:  # laid end to end, so in time order
+                if slot.start >= now:
+                    break  # this slot and every later one lie wholly in the future
+                overlap = max(0.0, min(now, slot.end) - max(last, slot.start))
+                promised += slot.cost * overlap / (slot.end - slot.start)
             spare = self._limits.limit_units_per_s * (now - last) - promised
             self._tokens = min(self._limits.burst_units, self._tokens + max(0.0, spare))
             self._slots = [slot for slot in self._slots if slot.end > now]

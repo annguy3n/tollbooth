@@ -15,3 +15,7 @@ class TaskNotFound(TollboothError):
 
 class UnknownHold(TollboothError):
     """The hold was already released, or never existed: a hold is released exactly once."""
+
+
+class BadScenario(TollboothError, ValueError):
+    """A scenario request names no scenario, or a parameter that is unknown or out of range."""

@@ -1,18 +1,21 @@
 """HTTP surface: the trust boundary. Everything from outside is validated here."""
 
 import math
+import random
+from dataclasses import asdict
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Path, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
-from tollbooth.backend import Backend, InstantBackend
+from tollbooth.backend import Backend, BackendModel, BackendParams, SimulatedBackend
 from tollbooth.clock import Clock, SystemClock
-from tollbooth.errors import TaskNotFound
+from tollbooth.errors import BadScenario, TaskNotFound
 from tollbooth.gate import Limits
 from tollbooth.ledger import Ledger, TaskSnapshot
 from tollbooth.refusals import Kind, LostPromise, Refusal, RetryKind
+from tollbooth.scenarios import SCENARIOS, run_scenario
 from tollbooth.service import Admission
 
 MAX_UNITS = 1_000_000
@@ -24,6 +27,7 @@ _STATUS: dict[Kind, int] = {
     Kind.BUDGET_EXHAUSTED: 409,
     Kind.COST_TOO_LARGE: 413,
     Kind.BACKEND_FAILED: 502,
+    Kind.ESTIMATE_EXCEEDED: 409,
 }
 
 DESCRIPTION = """
@@ -38,9 +42,14 @@ Admission control that agents can reason about.
 * **Refusals a model can act on.** Every refusal says why (`kind`), gives the numbers behind
   the decision, says what its `retry_after_s` is worth (`retry_after_kind`: `promise`, `hint`
   or `none`), and lists next steps.
+* **A simulated backend.** Admitted calls run on a modelled database: 100 units/s of capacity,
+  latency that climbs as it fills, and estimates that are sometimes too low (the call is then
+  stopped at its estimate: `estimate_exceeded`).
+* **Scenarios.** `POST /v1/scenarios/{name}/run` replays a stress case in simulated time from a
+  seed and checks the design's success criteria. The same seed always gives the same result.
 
 Try it: `POST /v1/tasks` with a small budget, then `POST /v1/tasks/{task_id}/calls` until the
-budget runs out.
+budget runs out. Or run `POST /v1/scenarios/herd/run` with `{"seed": 1}`.
 """
 
 
@@ -97,6 +106,53 @@ class RefusalOut(BaseModel):
     )
 
 
+class ScenarioIn(BaseModel):
+    seed: int = Field(default=1, ge=0, le=2**31 - 1)
+    params: dict[str, float] = Field(
+        default_factory=dict, description="Overrides; see `GET /v1/scenarios` for the ranges."
+    )
+
+
+class ParamOut(BaseModel):
+    default: int
+    low: int
+    high: int
+    description: str
+
+
+class ScenarioInfoOut(BaseModel):
+    name: str
+    description: str
+    params: dict[str, ParamOut]
+
+
+class CheckOut(BaseModel):
+    id: str = Field(description="The success criterion or invariant in DESIGN.md.")
+    claim: str
+    passed: bool
+    observed: str
+
+
+class BucketOut(BaseModel):
+    t: float = Field(description="Start of this simulated second.")
+    admitted_units: int
+    refused_calls: int
+
+
+class ScenarioOut(BaseModel):
+    name: str
+    seed: int
+    params: dict[str, int]
+    checks: list[CheckOut]
+    summary: dict[str, float]
+    refusals_by_kind: dict[str, int]
+    timeline: list[BucketOut]
+    samples: list[RefusalOut] = Field(description="The first refusal of each kind seen.")
+    baseline: dict[str, float] | None = Field(
+        description="The same run against a plain rate limiter, where the scenario has one."
+    )
+
+
 class NotFoundOut(BaseModel):
     detail: str
 
@@ -115,7 +171,7 @@ def _task_out(task: TaskSnapshot) -> TaskOut:
     )
 
 
-def _refusal_response(refusal: Refusal) -> JSONResponse:
+def _refusal_payload(refusal: Refusal) -> dict[str, object]:
     body = RefusalOut(
         kind=refusal.kind,
         message=refusal.message,
@@ -130,21 +186,32 @@ def _refusal_response(refusal: Refusal) -> JSONResponse:
     for optional in ("retry_before_s", "lost_promise"):  # omitted, not null, when not applicable
         if payload[optional] is None:
             del payload[optional]
+    return payload
+
+
+def _refusal_response(refusal: Refusal) -> JSONResponse:
     headers = {}
     if refusal.retry_after_kind is RetryKind.PROMISE and refusal.retry_after_s is not None:
         # Whole seconds, rounded up: still inside the promise window.
         headers["Retry-After"] = str(math.ceil(refusal.retry_after_s - 1e-9))
-    return JSONResponse(payload, status_code=_STATUS[refusal.kind], headers=headers)
+    return JSONResponse(
+        _refusal_payload(refusal), status_code=_STATUS[refusal.kind], headers=headers
+    )
 
 
 def create_app(
-    *, clock: Clock | None = None, backend: Backend | None = None, limits: Limits | None = None
+    *,
+    clock: Clock | None = None,
+    backend: Backend | None = None,
+    limits: Limits | None = None,
+    rng: random.Random | None = None,
 ) -> FastAPI:
     """Build the service. All state lives in this app instance; nothing is global."""
+    clock = clock or SystemClock()
+    if backend is None:
+        backend = SimulatedBackend(BackendModel(BackendParams(), rng or random.Random()), clock)
     ledger = Ledger()
-    admission = Admission(
-        ledger, backend or InstantBackend(), clock or SystemClock(), limits=limits
-    )
+    admission = Admission(ledger, backend, clock, limits=limits)
     app = FastAPI(title="Tollbooth", version="0.1.0", description=DESCRIPTION)
     not_found: dict[int | str, dict[str, object]] = {
         404: {"model": NotFoundOut, "description": "No task with this id."}
@@ -179,7 +246,11 @@ def create_app(
         response_model=AdmittedOut,
         responses={
             **not_found,
-            409: {"model": RefusalOut, "description": "Refused: `budget_exhausted`."},
+            409: {
+                "model": RefusalOut,
+                "description": "Refused: `budget_exhausted`, or `estimate_exceeded` (the call ran, "
+                "needed more than its estimate and was stopped there).",
+            },
             413: {"model": RefusalOut, "description": "Refused: `cost_too_large`."},
             429: {
                 "model": RefusalOut,
@@ -200,6 +271,49 @@ def create_app(
             cost=result.cost,
             consumed=result.consumed,
             task=_task_out(result.task),
+        )
+
+    @app.get("/v1/scenarios", tags=["scenarios"], summary="List the scenarios")
+    async def list_scenarios() -> list[ScenarioInfoOut]:
+        return [
+            ScenarioInfoOut(
+                name=name,
+                description=scenario.description,
+                params={key: ParamOut(**asdict(param)) for key, param in scenario.params.items()},
+            )
+            for name, scenario in SCENARIOS.items()
+        ]
+
+    @app.post(
+        "/v1/scenarios/{name}/run",
+        tags=["scenarios"],
+        summary="Run a scenario in simulated time",
+        response_model=ScenarioOut,
+        responses={404: {"model": NotFoundOut, "description": "No scenario with this name."}},
+    )
+    def run(name: str, body: ScenarioIn) -> JSONResponse:
+        """Replays the scenario against the real admission core and a fresh simulated backend,
+        separate from the live tasks. `checks` holds the success criteria it verified;
+        `baseline`, when present, is the same run against a plain rate limiter. Not `async`:
+        the run is CPU work, so it stays off the event loop."""
+        if name not in SCENARIOS:
+            return JSONResponse({"detail": f"unknown scenario {name!r}"}, status_code=404)
+        try:
+            result = run_scenario(name, body.seed, body.params)
+        except BadScenario as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=422)
+        return JSONResponse(
+            {
+                "name": result.name,
+                "seed": result.seed,
+                "params": result.params,
+                "checks": [asdict(check) for check in result.checks],
+                "summary": result.summary,
+                "refusals_by_kind": result.refusals_by_kind,
+                "timeline": [asdict(bucket) for bucket in result.timeline],
+                "samples": [_refusal_payload(refusal) for refusal in result.samples],
+                "baseline": result.baseline,
+            }
         )
 
     return app

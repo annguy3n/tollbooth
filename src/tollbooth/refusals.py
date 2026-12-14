@@ -16,6 +16,7 @@ class Kind(StrEnum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     COST_TOO_LARGE = "cost_too_large"
     BACKEND_FAILED = "backend_failed"
+    ESTIMATE_EXCEEDED = "estimate_exceeded"
 
 
 class RetryKind(StrEnum):
@@ -159,6 +160,26 @@ def backend_failed(task: TaskSnapshot, cost: int, failure: str) -> Refusal:
                 "Wait retry_after_s, then resend the same request; admission is not guaranteed.",
             ),
             NextStep("report_upward", "If it keeps failing, tell the parent agent."),
+        ),
+    )
+
+
+def estimate_exceeded(task: TaskSnapshot, cost: int) -> Refusal:
+    return _refusal(
+        Kind.ESTIMATE_EXCEEDED,
+        f"The call needed more than the {cost} units you estimated, so it was stopped at the "
+        f"estimate. The {cost} units are charged and no result was produced.",
+        {"cost": cost, "consumed": cost, "remaining": task.remaining},
+        0.0,
+        RetryKind.HINT,
+        (
+            NextStep(
+                "raise_estimate",
+                f"Resend with an estimate above {cost} if the budget allows; "
+                f"{task.remaining} units remain.",
+            ),
+            NextStep("narrow_query", "Or narrow the query so it fits the estimate."),
+            NextStep("report_upward", "If neither is possible, tell the parent agent."),
         ),
     )
 

@@ -2,6 +2,7 @@ import asyncio
 
 from fake_clock import FakeClock
 
+from tollbooth.backend import Ran
 from tollbooth.errors import TransportError
 from tollbooth.gate import Limits
 from tollbooth.ledger import Ledger
@@ -18,20 +19,20 @@ class GatedBackend:
         self.gate = asyncio.Event()
         self.in_flight = 0
 
-    async def run(self, cost: int) -> int:
+    async def run(self, cost: int) -> Ran:
         self.in_flight += 1
         await self.gate.wait()
-        return cost
+        return Ran(cost)
 
 
 class HangingBackend:
-    async def run(self, cost: int) -> int:
+    async def run(self, cost: int) -> Ran:
         await asyncio.Event().wait()
-        return cost
+        return Ran(cost)
 
 
 class FailingBackend:
-    async def run(self, cost: int) -> int:
+    async def run(self, cost: int) -> Ran:
         raise TransportError("connection reset")
 
 
@@ -136,3 +137,44 @@ async def test_cancelled_call_releases_the_hold() -> None:
     assert call.cancelled()
     end = ledger.snapshot(task_id)
     assert (end.spent, end.held) == (0, 0)
+
+
+class OverrunningBackend:
+    """The query needed more than its estimate, so the backend stopped it at the estimate."""
+
+    async def run(self, cost: int) -> Ran:
+        return Ran(consumed=cost, exceeded=True)
+
+
+class PartialBackend:
+    async def run(self, cost: int) -> Ran:
+        return Ran(consumed=cost - 2)
+
+
+async def test_a_call_stopped_at_its_estimate_is_charged_the_hold_and_told_why() -> None:
+    ledger = Ledger()
+    admission = Admission(ledger, OverrunningBackend(), FakeClock(), limits=AMPLE)
+    task_id = ledger.create(budget=100).task_id
+
+    refusal = await admission.call(task_id, "a1", 30)
+
+    assert isinstance(refusal, Refusal)
+    assert refusal.kind is Kind.ESTIMATE_EXCEEDED
+    assert refusal.retry_after_kind is RetryKind.HINT
+    assert refusal.numbers["consumed"] == 30
+    assert refusal.numbers["remaining"] == 70
+    assert refusal.next_steps[0].action == "raise_estimate"
+    end = ledger.snapshot(task_id)
+    assert (end.spent, end.held) == (30, 0)  # one wrong guess costs that call, nothing more
+
+
+async def test_a_call_that_uses_less_than_its_estimate_is_refunded_the_rest() -> None:
+    ledger = Ledger()
+    admission = Admission(ledger, PartialBackend(), FakeClock(), limits=AMPLE)
+    task_id = ledger.create(budget=100).task_id
+
+    admitted = await admission.call(task_id, "a1", 30)
+
+    assert isinstance(admitted, Admitted)
+    assert admitted.consumed == 28
+    assert ledger.snapshot(task_id).remaining == 72

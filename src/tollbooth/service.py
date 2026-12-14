@@ -7,7 +7,7 @@ from tollbooth.clock import Clock, Seconds
 from tollbooth.errors import TransportError
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Ledger, TaskSnapshot
-from tollbooth.refusals import Refusal, backend_failed
+from tollbooth.refusals import Refusal, backend_failed, estimate_exceeded
 
 
 @dataclass(slots=True, frozen=True)
@@ -46,12 +46,12 @@ class Admission:
         reservation = self._gate.decide(self._clock.monotonic(), task_id, agent_id, cost)
         if isinstance(reservation, Refusal):
             return reservation
-        consumed, failure = 0, None
+        consumed, exceeded, failure = 0, False, None
         try:
             async with self._clock.timeout(self._call_timeout_s):
-                # shortcut: clamps an overrun to the hold; slice 3 cancels the call at the hold
-                # and answers estimate_exceeded instead.
-                consumed = max(0, min(await self._backend.run(cost), cost))
+                ran = await self._backend.run(cost)
+                # The hold is a hard cap whatever the backend reports.
+                consumed, exceeded = max(0, min(ran.consumed, cost)), ran.exceeded
         except TimeoutError:
             failure = f"no answer within {self._call_timeout_s:g} s"
         except TransportError as exc:
@@ -62,4 +62,6 @@ class Admission:
         task = self._ledger.snapshot(task_id)
         if failure is not None:
             return backend_failed(task, cost, failure)
+        if exceeded:
+            return estimate_exceeded(task, cost)
         return Admitted(task, agent_id, cost, consumed)
