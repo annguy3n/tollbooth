@@ -94,7 +94,8 @@ calls run on the simulated backend and are settled before the response returns:
   serves the queue in order and about 30 % serves whoever arrives when a token is free.
 
 Admissions in any interval are therefore at most `burst + limit * T`, plus promises redeemed
-late inside their window (`promise_window_s`, default 5 s). After a cut to 0.7 x, slots quoted
+late inside their window (`promise_window_s`, default 15 s **[decided]**, raised from 5 s
+after the A4 spike). After a cut to 0.7 x, slots quoted
 before the cut use the whole new limit, the immediate lane gets nothing until they drain, and
 no promise moves. (The earlier draft used one bucket that could go negative. Its debt was
 repaid at the full limit while the promises were redeemed at 0.7 of it, so new arrivals were
@@ -127,46 +128,62 @@ a client that just waits and resends the same request redeems it; no token needs
 
 - Back inside the window: admitted, whatever other traffic is doing (I3).
 - Back early: `too_early`, the same promise, the remaining wait. No penalty, no second promise.
-- Back late: handled as a new request; the response's `previous_promise` says it expired and by
-  how much.
-- Asking for a larger cost than promised forfeits the promise; the response says so.
+- Back late: handled as a new request; the response says `lost_promise: expired` and, in
+  `numbers`, by how much (`late_by_s`).
+- Asking for a larger cost than promised forfeits the promise: `lost_promise: forfeited`.
 - Promise times are quoted against 0.7 x the current limit, so one cut by the feedback loop
   (below) never breaks a promise that was already made.
 
 **When a promise cannot be kept** **[decided: new `retry_after` plus a reason]**. The client
-learns it on its next contact, early or on time. The response carries
-`previous_promise: {id, outcome, reason}` so a broken promise is always named, and `kind` is:
+learns it on its next contact, early or on time, and `kind` is:
 
 - `capacity_reduced`: the limit was cut further than the headroom covers. Promises are replayed
   oldest first against the new limit. One that is still ready on time is untouched. One that is
   not keeps its place in line and gets a later time, which is again a `promise`. If the new time
-  would be past `max_wait_s`, the kind is `overloaded` and the retry is a `hint`.
+  would be past `max_wait_s`, the kind is `overloaded`, the retry is a `hint`, and
+  `lost_promise` is `revoked`.
 - `backend_unavailable`: traffic is blocked. Every outstanding promise is revoked and its budget
-  hold released; the retry is a `hint` pointing at the next health check.
-- `task_closed`: the task was cancelled; nothing to retry.
+  hold released; the retry is a `hint` pointing at the next health check; `lost_promise` is
+  `revoked`.
+- `task_closed`: the task was cancelled; nothing to retry; `lost_promise` is `revoked`.
 
 Every refusal counts how many times this caller has been rescheduled, and `next_steps` changes
 when the count grows (shrink the request, or report upward), so a flapping backend does not
 produce an endless polite loop.
 
-**Refusal body** (one schema for every kind):
+**Refusal body** **[decided: flat]** (one schema for every kind):
 
 ```json
 {
   "admitted": false,
-  "kind": "capacity_reduced",
-  "message": "The limit was cut from 100 to 49 units/s after backend p99 rose to 840 ms. Your slot moved; a new one is reserved.",
-  "numbers": {"cost": 5, "old_limit_units_per_s": 100, "new_limit_units_per_s": 49, "times_rescheduled": 1},
-  "retry_after_s": 2.5,
+  "kind": "rate_limited",
+  "message": "Your earlier reservation expired 0.9 s before you returned. 500 units are queued ahead of you; your slot opens in 12.70 s. A slot and the budget for this call are reserved for you.",
+  "numbers": {"cost": 500, "limit_units_per_s": 80, "available_now_units": 0, "queued_units_ahead": 500, "late_by_s": 0.9},
+  "retry_after_s": 12.7,
   "retry_after_kind": "promise",
-  "promise": {"id": "p_18", "expires_in_s": 7.5, "cost": 5},
-  "previous_promise": {"id": "p_17", "outcome": "revoked", "reason": "capacity_reduced"},
+  "retry_before_s": 27.7,
+  "lost_promise": "expired",
   "next_steps": [
-    {"action": "wait_then_retry", "after_s": 2.5, "detail": "Resend the same request; it will be admitted."},
-    {"action": "narrow_query", "detail": "A query that needs 2 units or less would be admitted now."}
+    {"action": "wait_then_retry", "detail": "Wait retry_after_s, then resend the same request; it will be admitted."}
   ]
 }
 ```
+
+| Field | Present | Meaning |
+|---|---|---|
+| `admitted` | always | `false` on a refusal |
+| `kind` | always | Why this call was refused |
+| `message` | always | One or two plain sentences, including what happened to a lost promise |
+| `numbers` | always | The figures behind the decision; keys vary by kind |
+| `retry_after_s` | always, may be null | Seconds to wait; null when waiting will not help |
+| `retry_after_kind` | always | `promise`, `hint` or `none` |
+| `next_steps` | always | One or more `{action, detail}` |
+| `retry_before_s` | only with a promise | The deadline: come back before this many seconds have passed |
+| `lost_promise` | only when a promise the caller held no longer stands | `expired` (came back after the window), `forfeited` (asked for more than promised) or `revoked` (withdrawn by the server; `kind` says why). Reported once. |
+
+Optional fields are omitted, not null. A promise is found by task and agent, so it has no id.
+`queued_units_ahead: 0` means nobody is ahead: the wait is only the time this call's own slot
+takes to build up, and the message says that instead of blaming earlier callers.
 
 HTTP status: 429 for `rate_limited`, `too_early`, `capacity_reduced`, `overloaded` (with a
 `Retry-After` header only when the retry is a `promise`); 503 `backend_unavailable`; 502
@@ -268,9 +285,9 @@ simulated backend's parameters or reset the demo.
 | I1 | For every task at every instant, `spent + held <= budget`. | Seeded random interleavings of calls, settles and expiries from many agents; concurrent requests through the ASGI app with calls held in flight (a check-then-act implementation fails it). |
 | I2 | Conservation: a call is charged at most its hold, and each hold is released exactly once (settle, refund, expiry, revocation or cancellation), so `held` returns to 0 when nothing is in flight or promised. | Ledger sum checked after every step of the interleaving test; fault injection: backend hang, timeout, client disconnect. |
 | I3 | A request that redeems a live promise inside its window is admitted. | Unit tests; scenario checker with adversarial competing traffic. |
-| I4 | A client whose promise was moved, dropped or expired is told so on its next contact through `previous_promise` (outcome and reason); promises change only for `capacity_reduced`, `backend_unavailable`, `task_closed` or expiry. | Unit tests per reason; scenario checker counts silent refusals, must be 0. |
+| I4 | A client whose promise was moved, dropped or expired is told so on its next contact, through `kind` (`capacity_reduced`) or `lost_promise`; promises change only for `capacity_reduced`, `backend_unavailable`, `task_closed` or expiry. | Unit tests per reason; scenario checker counts silent refusals, must be 0. |
 | I5 | Only `retry_after_kind: promise` is backed by a reservation, and it always is; a single cut of the limit breaks no existing promise; with promises redeemed on time, admissions in any interval T are at most `burst + limit * T`. | Unit tests; property test over random limits, arrivals and promise queues. |
-| I6 | Every refusal has `kind`, `message`, `numbers`, `retry_after_kind`, `next_steps`; `retry_after_s` is null exactly when `retry_after_kind` is `none`. | Schema test over every refusal produced in unit tests and scenarios. |
+| I6 | Every refusal has `kind`, `message`, `numbers`, `retry_after_kind`, `next_steps`; `retry_after_s` is null exactly when `retry_after_kind` is `none`, and `retry_before_s` is present exactly when it is `promise`. | Schema test over every refusal produced in unit tests and scenarios. |
 | I7 | A scenario is a pure function of (name, seed, parameters). | Run twice, compare; lint already bans wall-clock reads. |
 | I8 | State is bounded: exceeding a cap is an explicit refusal, never unbounded growth. | Unit tests at each cap. |
 
@@ -356,11 +373,12 @@ simulated backend's parameters or reset the demo.
 - **Cold start.** A herd that arrives before the loop has warmed up is quoted against
   `initial_limit` and may not fit inside `max_wait_s`. S2 is measured after warm-up.
 - **Late redemptions.** Promises redeemed late in their window arrive on top of the current
-  slots, so the backend can briefly see more than the limit. A short window keeps this small.
+  slots, so the backend can briefly see more than the limit. The 15 s window makes this larger
+  than at 5 s, and a no-show holds its budget 10 s longer; `herd` and `overload` measure it.
 - **Promise window against imprecise waiters.** In the A4 spike, half the agents returned later
   than the 5 s window because their own tooling added delay, lost the promise and queued
-  again. A wait tool fixed this in a spike but is deferred, so until it is built this risk
-  stands with the 5 s window.
+  again. The window is now 15 s, which would have covered every miss in that spike (the
+  latest was about 6 s late). The wait tool, which removes the problem, is deferred.
 - **Scope against the 5-hour box** **[decided]**. Five slices, the last two heavy. The main
   degradation and overload chart is never cut. If time runs short, cut in this order: outage
   (the block, the health check and its scenario), live backend controls, baseline limiter.

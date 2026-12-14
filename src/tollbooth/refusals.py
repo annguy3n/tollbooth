@@ -26,29 +26,26 @@ class RetryKind(StrEnum):
     NONE = "none"  # waiting will not help
 
 
+class LostPromise(StrEnum):
+    """Why a promise this caller held no longer stands."""
+
+    EXPIRED = "expired"  # came back after the window closed
+    FORFEITED = "forfeited"  # asked for more than was promised
+    REVOKED = "revoked"  # withdrawn by the server; `kind` says why
+
+
+@dataclass(slots=True, frozen=True)
+class Lost:
+    """A lost promise, reported once on its owner's next contact."""
+
+    why: LostPromise
+    late_by_s: Seconds | None = None
+
+
 @dataclass(slots=True, frozen=True)
 class NextStep:
     action: str
     detail: str
-    after_s: Seconds | None = None
-
-
-@dataclass(slots=True, frozen=True)
-class PromiseInfo:
-    """The reservation behind a `promise` retry: come back inside the window and get in."""
-
-    id: str
-    expires_in_s: Seconds
-    cost: int
-
-
-@dataclass(slots=True, frozen=True)
-class PreviousPromise:
-    """A promise this caller held and lost, reported on its next contact."""
-
-    id: str
-    outcome: str  # "expired" | "forfeited"
-    late_by_s: Seconds | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -59,8 +56,8 @@ class Refusal:
     retry_after_s: Seconds | None
     retry_after_kind: RetryKind
     next_steps: tuple[NextStep, ...]
-    promise: PromiseInfo | None = None
-    previous_promise: PreviousPromise | None = None
+    retry_before_s: Seconds | None = None  # the promise's deadline
+    lost_promise: LostPromise | None = None
 
     def __post_init__(self) -> None:
         if not self.numbers:
@@ -69,16 +66,53 @@ class Refusal:
             raise ValueError("a refusal must carry next_steps")
         if (self.retry_after_s is None) != (self.retry_after_kind is RetryKind.NONE):
             raise ValueError("retry_after_s is null exactly when retry_after_kind is none")
-        if (self.promise is None) != (self.retry_after_kind is not RetryKind.PROMISE):
-            raise ValueError("a promise is attached exactly when retry_after_kind is promise")
+        if (self.retry_before_s is None) != (self.retry_after_kind is not RetryKind.PROMISE):
+            raise ValueError("retry_before_s is set exactly when retry_after_kind is promise")
 
 
 _BACKEND_RETRY_HINT: Seconds = 1.0
+_RESERVED = "A slot and the budget for this call are reserved for you."
+_WAIT_AND_RESEND = NextStep(
+    "wait_then_retry", "Wait retry_after_s, then resend the same request; it will be admitted."
+)
 
 
-def budget_exhausted(
-    task: TaskSnapshot, cost: int, previous: PreviousPromise | None = None
+def _refusal(
+    kind: Kind,
+    message: str,
+    numbers: dict[str, int | float],
+    retry_after_s: Seconds | None,
+    retry_after_kind: RetryKind,
+    next_steps: tuple[NextStep, ...],
+    *,
+    retry_before_s: Seconds | None = None,
+    lost: Lost | None = None,
 ) -> Refusal:
+    """Build a refusal, telling the caller first about a promise it held and lost."""
+    if lost is None:
+        return Refusal(
+            kind, message, numbers, retry_after_s, retry_after_kind, next_steps, retry_before_s
+        )
+    if lost.why is LostPromise.EXPIRED and lost.late_by_s is not None:
+        numbers = {**numbers, "late_by_s": lost.late_by_s}
+        preface = f"Your earlier reservation expired {lost.late_by_s:.1f} s before you returned. "
+    elif lost.why is LostPromise.FORFEITED:
+        preface = "You asked for more than your reservation covered, so it was released. "
+    else:
+        preface = f"Your earlier reservation no longer stands ({lost.why}). "
+    return Refusal(
+        kind,
+        preface + message,
+        numbers,
+        retry_after_s,
+        retry_after_kind,
+        next_steps,
+        retry_before_s,
+        lost.why,
+    )
+
+
+def budget_exhausted(task: TaskSnapshot, cost: int, lost: Lost | None = None) -> Refusal:
     numbers: dict[str, int | float] = {
         "cost": cost,
         "budget": task.budget,
@@ -108,13 +142,11 @@ def budget_exhausted(
             f"A query that needs {task.remaining} units or less would pass the budget check now.",
         )
         steps = (narrow, report)
-    return Refusal(
-        Kind.BUDGET_EXHAUSTED, message, numbers, None, RetryKind.NONE, steps, None, previous
-    )
+    return _refusal(Kind.BUDGET_EXHAUSTED, message, numbers, None, RetryKind.NONE, steps, lost=lost)
 
 
 def backend_failed(task: TaskSnapshot, cost: int, failure: str) -> Refusal:
-    return Refusal(
+    return _refusal(
         Kind.BACKEND_FAILED,
         f"The call was admitted but the backend failed ({failure}). Nothing was charged; "
         f"the {cost} reserved units are back in the budget. The retry time is an estimate.",
@@ -124,61 +156,68 @@ def backend_failed(task: TaskSnapshot, cost: int, failure: str) -> Refusal:
         (
             NextStep(
                 "wait_then_retry",
-                "Resend the same request; admission is not guaranteed.",
-                _BACKEND_RETRY_HINT,
+                "Wait retry_after_s, then resend the same request; admission is not guaranteed.",
             ),
             NextStep("report_upward", "If it keeps failing, tell the parent agent."),
         ),
     )
 
 
-_RESEND = "Resend the same request; it will be admitted."
-
-
 def rate_limited(
     cost: int,
     wait: Seconds,
+    window: Seconds,
     limit: float,
+    available_now: float,
     queued_units_ahead: int,
-    promise: PromiseInfo,
-    previous: PreviousPromise | None,
+    lost: Lost | None,
 ) -> Refusal:
-    return Refusal(
+    if queued_units_ahead:
+        why = (
+            f"{queued_units_ahead} units are queued ahead of you; your slot opens in {wait:.2f} s."
+        )
+    else:
+        why = (
+            f"This call needs {cost} units and {available_now:g} are available right now; "
+            f"capacity for it will have built up in {wait:.2f} s."
+        )
+    return _refusal(
         Kind.RATE_LIMITED,
-        f"Backend capacity is committed to earlier callers for the next {wait:.2f} s. "
-        "A slot and the budget for this call are reserved for you.",
+        f"{why} {_RESERVED}",
         {
             "cost": cost,
             "limit_units_per_s": limit,
+            "available_now_units": available_now,
             "queued_units_ahead": queued_units_ahead,
-            "wait_s": wait,
         },
         wait,
         RetryKind.PROMISE,
-        (NextStep("wait_then_retry", _RESEND, wait),),
-        promise,
-        previous,
+        (_WAIT_AND_RESEND,),
+        retry_before_s=wait + window,
+        lost=lost,
     )
 
 
-def too_early(cost: int, remaining_wait: Seconds, promise: PromiseInfo) -> Refusal:
-    return Refusal(
+def too_early(
+    cost: int, promised_cost: int, remaining_wait: Seconds, remaining_window: Seconds
+) -> Refusal:
+    return _refusal(
         Kind.TOO_EARLY,
         f"You hold a reserved slot that opens in {remaining_wait:.2f} s. "
         "Nothing was lost by asking early.",
-        {"cost": cost, "promised_cost": promise.cost, "remaining_wait_s": remaining_wait},
+        {"cost": cost, "promised_cost": promised_cost},
         remaining_wait,
         RetryKind.PROMISE,
-        (NextStep("wait_then_retry", _RESEND, remaining_wait),),
-        promise,
+        (_WAIT_AND_RESEND,),
+        retry_before_s=remaining_window,
     )
 
 
 def overloaded(
-    cost: int, wait: Seconds, max_wait: Seconds, limit: float, previous: PreviousPromise | None
+    cost: int, wait: Seconds, max_wait: Seconds, limit: float, lost: Lost | None
 ) -> Refusal:
     hint = wait - max_wait
-    return Refusal(
+    return _refusal(
         Kind.OVERLOADED,
         f"The queue is too long: this call would wait {wait:.1f} s and the longest wait that "
         f"can be promised is {max_wait:g} s. Nothing was reserved. In about {hint:.1f} s the "
@@ -187,17 +226,18 @@ def overloaded(
         hint,
         RetryKind.HINT,
         (
-            NextStep("wait_then_retry", "Ask again; admission is not guaranteed.", hint),
+            NextStep(
+                "wait_then_retry", "Wait retry_after_s and ask again; admission is not guaranteed."
+            ),
             NextStep("narrow_query", "A cheaper query needs a shorter slot and may fit sooner."),
             NextStep("report_upward", "If the work is urgent, tell the parent agent."),
         ),
-        None,
-        previous,
+        lost=lost,
     )
 
 
-def cost_too_large(cost: int, max_cost: int, previous: PreviousPromise | None) -> Refusal:
-    return Refusal(
+def cost_too_large(cost: int, max_cost: int, lost: Lost | None) -> Refusal:
+    return _refusal(
         Kind.COST_TOO_LARGE,
         f"A single call may cost at most {max_cost} units; you asked for {cost}. "
         "Waiting will not change this.",
@@ -208,6 +248,5 @@ def cost_too_large(cost: int, max_cost: int, previous: PreviousPromise | None) -
             NextStep("narrow_query", f"Split or narrow the query to {max_cost} units or less."),
             NextStep("report_upward", "Tell the parent agent the query is too large to run."),
         ),
-        None,
-        previous,
+        lost=lost,
     )

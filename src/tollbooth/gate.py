@@ -8,15 +8,14 @@ each `cost / (headroom * limit)` long. The immediate lane is a small bucket that
 with what the promise lane is not using at that moment.
 """
 
-import itertools
 import math
 from dataclasses import dataclass
 
 from tollbooth.clock import Seconds
 from tollbooth.ledger import BudgetRefused, Hold, Ledger
 from tollbooth.refusals import (
-    PreviousPromise,
-    PromiseInfo,
+    Lost,
+    LostPromise,
     Refusal,
     budget_exhausted,
     cost_too_large,
@@ -34,7 +33,7 @@ class Limits:
     limit_units_per_s: float = 80.0
     burst_units: float = 5.0
     max_wait_s: Seconds = 30.0
-    promise_window_s: Seconds = 5.0
+    promise_window_s: Seconds = 15.0
     headroom: float = 0.7  # promise slots are quoted against headroom * limit
 
     def __post_init__(self) -> None:
@@ -62,7 +61,6 @@ class _Slot:
 
 @dataclass(slots=True)
 class _Promise:
-    promise_id: str
     cost: int
     not_before: Seconds
     expires_at: Seconds
@@ -72,8 +70,7 @@ class _Promise:
 
 @dataclass(slots=True, frozen=True)
 class _Lost:
-    promise_id: str
-    outcome: str
+    why: LostPromise
     expired_at: Seconds | None
     noted_at: Seconds
 
@@ -90,7 +87,6 @@ class Gate:
         self._slots: list[_Slot] = []
         self._promises: dict[_Key, _Promise] = {}
         self._lost: dict[_Key, _Lost] = {}
-        self._ids = itertools.count(1)
 
     def decide(self, now: Seconds, task_id: str, agent_id: str, cost: int) -> Hold | Refusal:
         """Return the hold of an admitted call, or the refusal. Raises TaskNotFound."""
@@ -105,19 +101,22 @@ class Gate:
         promise = self._promises.get(key)
         if promise is not None:
             if cost > promise.cost:
-                self._drop(key, promise, now, "forfeited")
+                self._drop(key, promise, now, LostPromise.FORFEITED)
             elif now < promise.not_before - _EPS:
-                return too_early(cost, promise.not_before - now, self._info(promise, now))
+                return too_early(
+                    cost, promise.cost, promise.not_before - now, promise.expires_at - now
+                )
             else:
                 return self._redeem(key, promise, cost)
 
-        previous = self._previous(key, now)
+        lost = self._lost_note(key, now)
         if cost > limits.max_cost:
-            return cost_too_large(cost, limits.max_cost, previous)
+            return cost_too_large(cost, limits.max_cost, lost)
         hold = self._ledger.reserve(task_id, agent_id, cost)
         if isinstance(hold, BudgetRefused):
-            return budget_exhausted(hold.task, cost, previous)
-        if self._tokens >= cost:
+            return budget_exhausted(hold.task, cost, lost)
+        available = self._tokens
+        if available >= cost:
             self._tokens -= cost
             return hold
 
@@ -127,15 +126,18 @@ class Gate:
         wait = end - now
         if wait > limits.max_wait_s:
             self._ledger.settle(hold, 0)
-            return overloaded(cost, wait, limits.max_wait_s, limits.limit_units_per_s, previous)
+            return overloaded(cost, wait, limits.max_wait_s, limits.limit_units_per_s, lost)
         slot = _Slot(start, end, cost)
         self._slots.append(slot)
-        promise = _Promise(
-            f"p_{next(self._ids)}", cost, end, end + limits.promise_window_s, hold, slot
-        )
-        self._promises[key] = promise
+        self._promises[key] = _Promise(cost, end, end + limits.promise_window_s, hold, slot)
         return rate_limited(
-            cost, wait, limits.limit_units_per_s, queued, self._info(promise, now), previous
+            cost,
+            wait,
+            limits.promise_window_s,
+            limits.limit_units_per_s,
+            available,
+            queued,
+            lost,
         )
 
     def _redeem(self, key: _Key, promise: _Promise, cost: int) -> Hold | Refusal:
@@ -151,30 +153,26 @@ class Gate:
             return budget_exhausted(hold.task, cost)
         return hold
 
-    def _info(self, promise: _Promise, now: Seconds) -> PromiseInfo:
-        return PromiseInfo(promise.promise_id, promise.expires_at - now, promise.cost)
-
-    def _previous(self, key: _Key, now: Seconds) -> PreviousPromise | None:
+    def _lost_note(self, key: _Key, now: Seconds) -> Lost | None:
         lost = self._lost.pop(key, None)
         if lost is None:
             return None
-        late_by = None if lost.expired_at is None else now - lost.expired_at
-        return PreviousPromise(lost.promise_id, lost.outcome, late_by)
+        return Lost(lost.why, None if lost.expired_at is None else now - lost.expired_at)
 
-    def _drop(self, key: _Key, promise: _Promise, now: Seconds, outcome: str) -> None:
+    def _drop(self, key: _Key, promise: _Promise, now: Seconds, why: LostPromise) -> None:
         """Release everything a promise holds and remember why, for its owner's next contact."""
         del self._promises[key]
         self._ledger.settle(promise.hold, 0)
         if promise.slot.end > now and promise.slot in self._slots:
             self._slots.remove(promise.slot)  # an unused future slot goes back to the limit
-        expired_at = promise.expires_at if outcome == "expired" else None
-        self._lost[key] = _Lost(promise.promise_id, outcome, expired_at, now)
+        expired_at = promise.expires_at if why is LostPromise.EXPIRED else None
+        self._lost[key] = _Lost(why, expired_at, now)
 
     def sweep(self, now: Seconds) -> None:
         """Expire promises whose window has closed, releasing their budget holds."""
         for key, promise in list(self._promises.items()):
             if promise.expires_at < now - _EPS:
-                self._drop(key, promise, now, "expired")
+                self._drop(key, promise, now, LostPromise.EXPIRED)
         for key, lost in list(self._lost.items()):
             if now - lost.noted_at > _NOTE_TTL:
                 del self._lost[key]

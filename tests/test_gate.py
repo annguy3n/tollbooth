@@ -5,7 +5,7 @@ import pytest
 
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Hold, Ledger
-from tollbooth.refusals import Kind, Refusal, RetryKind
+from tollbooth.refusals import Kind, LostPromise, Refusal, RetryKind
 
 # limit 10 units/s, promise lane quoted at 0.7 * 10 = 7 units/s, burst 2.
 LIMITS = Limits(limit_units_per_s=10.0, burst_units=2.0, max_wait_s=30.0, promise_window_s=5.0)
@@ -37,10 +37,12 @@ def test_beyond_the_burst_the_caller_gets_a_promise() -> None:
     assert refusal.kind is Kind.RATE_LIMITED
     assert refusal.retry_after_kind is RetryKind.PROMISE
     assert refusal.retry_after_s == pytest.approx(1.0)  # 7 units at 7 units/s
-    assert refusal.promise is not None
-    assert refusal.promise.cost == 7
-    assert refusal.promise.expires_in_s == pytest.approx(6.0)
+    assert refusal.retry_before_s == pytest.approx(6.0)  # the slot plus the 5 s window
+    assert refusal.lost_promise is None
     assert refusal.numbers["limit_units_per_s"] == 10.0
+    assert refusal.numbers["queued_units_ahead"] == 0
+    assert "earlier callers" not in refusal.message  # nobody is ahead; say what is true
+    assert "7 units" in refusal.message and "0 are available" in refusal.message
     assert [s.action for s in refusal.next_steps] == ["wait_then_retry"]
     assert ledger.snapshot(task).held == 2 + 7  # the promise holds its budget too
 
@@ -55,6 +57,7 @@ def test_promises_queue_one_after_another() -> None:
     assert first.retry_after_s == pytest.approx(1.0)
     assert second.retry_after_s == pytest.approx(3.0)  # behind b: 1 s + 14 / 7
     assert second.numbers["queued_units_ahead"] == 7
+    assert "7 units are queued ahead" in second.message
 
 
 def test_waiting_the_retry_after_gets_you_in_despite_other_traffic() -> None:
@@ -83,8 +86,8 @@ def test_coming_back_early_keeps_the_same_promise() -> None:
     assert early.kind is Kind.TOO_EARLY
     assert early.retry_after_kind is RetryKind.PROMISE
     assert early.retry_after_s == pytest.approx(0.6)
-    assert early.promise is not None and promised.promise is not None
-    assert early.promise.id == promised.promise.id
+    assert early.retry_before_s is not None and promised.retry_before_s is not None
+    assert early.retry_before_s == pytest.approx(promised.retry_before_s - 0.4)  # same deadline
     # No second slot was taken: the next caller queues right behind c, not behind a duplicate.
     assert behind.retry_after_s == pytest.approx(2.0)
     assert _refused(gate.decide(0.4, task, "d", 7)).retry_after_s == pytest.approx(3.0 - 0.4)
@@ -110,11 +113,13 @@ def test_coming_back_late_is_a_new_request_and_says_the_promise_expired() -> Non
     late = _refused(gate.decide(8.0, task, "b", 7))
 
     assert late.kind is Kind.RATE_LIMITED
-    assert late.previous_promise is not None and promised.promise is not None
-    assert late.previous_promise.id == promised.promise.id
-    assert late.previous_promise.outcome == "expired"
-    assert late.previous_promise.late_by_s == pytest.approx(2.0)
-    assert late.promise is not None and late.promise.id != promised.promise.id
+    assert promised.lost_promise is None
+    assert late.lost_promise is LostPromise.EXPIRED
+    assert late.numbers["late_by_s"] == pytest.approx(2.0)
+    assert "expired" in late.message
+    assert late.retry_after_kind is RetryKind.PROMISE  # and a new slot is reserved
+    again = _refused(gate.decide(8.1, task, "b", 7))
+    assert again.lost_promise is None  # reported once
 
 
 def test_asking_for_more_than_promised_forfeits_the_promise() -> None:
@@ -125,11 +130,9 @@ def test_asking_for_more_than_promised_forfeits_the_promise() -> None:
     bigger = _refused(gate.decide(1.0, task, "b", 14))
 
     assert bigger.kind is Kind.RATE_LIMITED
-    assert bigger.previous_promise is not None and promised.promise is not None
-    assert (bigger.previous_promise.id, bigger.previous_promise.outcome) == (
-        promised.promise.id,
-        "forfeited",
-    )
+    assert promised.lost_promise is None
+    assert bigger.lost_promise is LostPromise.FORFEITED
+    assert "late_by_s" not in bigger.numbers
     assert ledger.snapshot(task).held == 2 + 14  # the old 7 was released
 
 
@@ -165,7 +168,7 @@ def test_no_promise_past_the_max_wait() -> None:
     assert refusal.kind is Kind.OVERLOADED
     assert refusal.retry_after_kind is RetryKind.HINT
     assert refusal.retry_after_s == pytest.approx(1.0)  # when the wait would fit again
-    assert refusal.promise is None
+    assert refusal.retry_before_s is None
     assert refusal.numbers["max_wait_s"] == 3.0
     assert ledger.snapshot(task).held == 2 + 14  # nothing held for c
 

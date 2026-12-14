@@ -63,6 +63,9 @@ async def test_over_budget_call_gets_a_valid_refusal(client: httpx.AsyncClient) 
     assert refusal.numbers == {"cost": 5, "budget": 50, "spent": 50, "held": 0, "remaining": 0}
     assert (refusal.retry_after_kind, refusal.retry_after_s) == (RetryKind.NONE, None)
     assert len(refusal.next_steps) >= 1
+    body = response.json()
+    assert body["retry_after_s"] is None  # present and null: "do not wait" is information
+    assert "retry_before_s" not in body and "lost_promise" not in body
 
 
 async def test_unknown_task_is_404(client: httpx.AsyncClient) -> None:
@@ -156,7 +159,16 @@ async def test_waiting_the_retry_after_gets_admitted_over_http() -> None:
         assert (refusal.kind, refusal.retry_after_kind) == ("rate_limited", RetryKind.PROMISE)
         assert refusal.retry_after_s == pytest.approx(1.0)
         assert refused.headers["retry-after"] == "1"
-        assert refusal.promise is not None
+        assert refusal.retry_before_s == pytest.approx(1.0 + 15.0)  # slot plus default window
+        body = refused.json()
+        assert "lost_promise" not in body  # optional fields are omitted, not null
+        assert "promise" not in body and "previous_promise" not in body
+        assert body["next_steps"] == [
+            {
+                "action": "wait_then_retry",
+                "detail": "Wait retry_after_s, then resend the same request; it will be admitted.",
+            }
+        ]
 
         for i in range(10):  # other traffic keeps arriving while b waits
             await client.post(url, json={"agent_id": f"crowd{i}", "cost": 3})
@@ -227,6 +239,6 @@ async def test_reading_a_task_does_not_show_budget_held_by_an_expired_promise() 
         assert promised.status_code == 429
         assert (await client.get(f"/v1/tasks/{task_id}")).json()["held"] == 7
 
-        await clock.advance(1.0 + 5.0 + 0.1)  # past the slot and its window; a never returns
+        await clock.advance(1.0 + 15.0 + 0.1)  # past the slot and its window; a never returns
 
         assert (await client.get(f"/v1/tasks/{task_id}")).json()["held"] == 0

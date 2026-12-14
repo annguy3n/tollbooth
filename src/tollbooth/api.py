@@ -12,7 +12,7 @@ from tollbooth.clock import Clock, SystemClock
 from tollbooth.errors import TaskNotFound
 from tollbooth.gate import Limits
 from tollbooth.ledger import Ledger, TaskSnapshot
-from tollbooth.refusals import Kind, Refusal, RetryKind
+from tollbooth.refusals import Kind, LostPromise, Refusal, RetryKind
 from tollbooth.service import Admission
 
 MAX_UNITS = 1_000_000
@@ -75,19 +75,6 @@ class AdmittedOut(BaseModel):
 class NextStepOut(BaseModel):
     action: str
     detail: str
-    after_s: float | None = None
-
-
-class PromiseOut(BaseModel):
-    id: str
-    expires_in_s: float = Field(description="Come back before this many seconds have passed.")
-    cost: int = Field(description="The promise covers a call of up to this cost.")
-
-
-class PreviousPromiseOut(BaseModel):
-    id: str
-    outcome: str = Field(description="`expired` or `forfeited`.")
-    late_by_s: float | None = None
 
 
 class RefusalOut(BaseModel):
@@ -100,11 +87,13 @@ class RefusalOut(BaseModel):
         description="`promise`: reserved for you. `hint`: an estimate. `none`: do not wait."
     )
     next_steps: list[NextStepOut] = Field(min_length=1)
-    promise: PromiseOut | None = Field(
-        default=None, description="Present exactly when `retry_after_kind` is `promise`."
+    retry_before_s: float | None = Field(
+        default=None,
+        description="Only with a promise: come back before this many seconds have passed.",
     )
-    previous_promise: PreviousPromiseOut | None = Field(
-        default=None, description="A promise you held and lost, reported once."
+    lost_promise: LostPromise | None = Field(
+        default=None,
+        description="Only when you held a promise that no longer stands. Reported once.",
     )
 
 
@@ -133,29 +122,19 @@ def _refusal_response(refusal: Refusal) -> JSONResponse:
         numbers=refusal.numbers,
         retry_after_s=refusal.retry_after_s,
         retry_after_kind=refusal.retry_after_kind,
-        next_steps=[
-            NextStepOut(action=s.action, detail=s.detail, after_s=s.after_s)
-            for s in refusal.next_steps
-        ],
+        next_steps=[NextStepOut(action=s.action, detail=s.detail) for s in refusal.next_steps],
+        retry_before_s=refusal.retry_before_s,
+        lost_promise=refusal.lost_promise,
     )
+    payload = body.model_dump(mode="json")
+    for optional in ("retry_before_s", "lost_promise"):  # omitted, not null, when not applicable
+        if payload[optional] is None:
+            del payload[optional]
     headers = {}
-    if refusal.promise is not None and refusal.retry_after_s is not None:
-        body.promise = PromiseOut(
-            id=refusal.promise.id,
-            expires_in_s=refusal.promise.expires_in_s,
-            cost=refusal.promise.cost,
-        )
+    if refusal.retry_after_kind is RetryKind.PROMISE and refusal.retry_after_s is not None:
         # Whole seconds, rounded up: still inside the promise window.
         headers["Retry-After"] = str(math.ceil(refusal.retry_after_s - 1e-9))
-    if refusal.previous_promise is not None:
-        body.previous_promise = PreviousPromiseOut(
-            id=refusal.previous_promise.id,
-            outcome=refusal.previous_promise.outcome,
-            late_by_s=refusal.previous_promise.late_by_s,
-        )
-    return JSONResponse(
-        body.model_dump(mode="json"), status_code=_STATUS[refusal.kind], headers=headers
-    )
+    return JSONResponse(payload, status_code=_STATUS[refusal.kind], headers=headers)
 
 
 def create_app(

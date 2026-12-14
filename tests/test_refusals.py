@@ -21,3 +21,13 @@ def test_retry_after_is_null_exactly_when_its_kind_is_none() -> None:
 
     ok = Refusal(Kind.BACKEND_FAILED, "m", {"cost": 1}, 1.0, RetryKind.HINT, STEP)
     assert ok.retry_after_s == 1.0
+
+
+def test_retry_before_is_present_exactly_when_the_retry_is_a_promise() -> None:
+    with pytest.raises(ValueError, match="retry_before"):
+        Refusal(Kind.RATE_LIMITED, "m", {"cost": 1}, 1.0, RetryKind.PROMISE, STEP)
+    with pytest.raises(ValueError, match="retry_before"):
+        Refusal(Kind.BACKEND_FAILED, "m", {"cost": 1}, 1.0, RetryKind.HINT, STEP, 6.0)
+
+    ok = Refusal(Kind.RATE_LIMITED, "m", {"cost": 1}, 1.0, RetryKind.PROMISE, STEP, 6.0)
+    assert ok.retry_before_s == 6.0
