@@ -24,6 +24,7 @@ MAX_UNITS = 1_000_000
 _STATUS: dict[Kind, int] = {
     Kind.RATE_LIMITED: 429,
     Kind.TOO_EARLY: 429,
+    Kind.CAPACITY_REDUCED: 429,
     Kind.OVERLOADED: 429,
     Kind.BUDGET_EXHAUSTED: 409,
     Kind.COST_TOO_LARGE: 413,
@@ -263,7 +264,8 @@ def create_app(
             413: {"model": RefusalOut, "description": "Refused: `cost_too_large`."},
             429: {
                 "model": RefusalOut,
-                "description": "Refused: `rate_limited`, `too_early` or `overloaded`. "
+                "description": "Refused: `rate_limited`, `too_early`, `capacity_reduced` or "
+                "`overloaded`. "
                 "A `Retry-After` header is sent only when the retry is a promise.",
             },
             502: {"model": RefusalOut, "description": "Admitted, but the backend failed."},

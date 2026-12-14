@@ -21,6 +21,7 @@ from tollbooth.refusals import (
     LostPromise,
     Refusal,
     budget_exhausted,
+    capacity_reduced,
     cost_too_large,
     overloaded,
     rate_limited,
@@ -60,6 +61,7 @@ class _Slot:
     start: Seconds
     end: Seconds
     cost: int
+    owner: tuple[str, str]  # the (task_id, agent_id) it was promised to
 
 
 @dataclass(slots=True)
@@ -69,6 +71,8 @@ class _Promise:
     expires_at: Seconds
     hold: Hold
     slot: _Slot
+    times_rescheduled: int = 0
+    untold: bool = False  # moved by a cut, and its owner has not been told yet
 
 
 @dataclass(slots=True, frozen=True)
@@ -108,6 +112,15 @@ class Gate:
         if promise is not None:
             if cost > promise.cost:
                 self._drop(key, promise, now, LostPromise.FORFEITED)
+            elif now < promise.not_before - _EPS and promise.untold:
+                promise.untold = False
+                return capacity_reduced(
+                    cost,
+                    promise.not_before - now,
+                    promise.expires_at - now,
+                    limits.limit_units_per_s,
+                    promise.times_rescheduled,
+                )
             elif now < promise.not_before - _EPS:
                 return too_early(
                     cost, promise.cost, promise.not_before - now, promise.expires_at - now
@@ -133,7 +146,7 @@ class Gate:
         if wait > limits.max_wait_s:
             self._ledger.settle(hold, 0)
             return overloaded(cost, wait, limits.max_wait_s, limits.limit_units_per_s, lost)
-        slot = _Slot(start, end, cost)
+        slot = _Slot(start, end, cost, key)
         self._slots.append(slot)
         self._queued_units += cost
         promise = _Promise(cost, end, end + limits.promise_window_s, hold, slot)
@@ -183,7 +196,8 @@ class Gate:
         """Expire promises whose window has closed, releasing their budget holds."""
         while self._expiries and self._expiries[0][0] < now - _EPS:
             _, _, key, promise = heapq.heappop(self._expiries)
-            if self._promises.get(key) is promise:  # not redeemed or dropped in the meantime
+            # Skip entries for promises redeemed, dropped or moved to a later expiry since.
+            if self._promises.get(key) is promise and promise.expires_at < now - _EPS:
                 self._drop(key, promise, now, LostPromise.EXPIRED)
         while self._lost:
             key = next(iter(self._lost))
@@ -198,7 +212,43 @@ class Gate:
     def set_limit(self, now: Seconds, limit_units_per_s: float) -> None:
         """Change the limit from `now` on. Slots already promised keep their times."""
         self._refill(now)  # what accrued up to now accrued at the old limit
+        cut = limit_units_per_s < self._limits.limit_units_per_s
         self._limits = replace(self._limits, limit_units_per_s=limit_units_per_s)
+        if cut:
+            self._replay(now)
+
+    def _replay(self, now: Seconds) -> None:
+        """After a cut, replay the promised slots oldest first against the new limit.
+
+        A slot that is still ready on time is untouched. One that is not keeps its place in
+        line and gets a later time, and its owner is told on its next contact. One that would
+        now wait past `max_wait_s` is revoked and its budget hold released.
+        """
+        limits = self._limits
+        ready = now  # when the new limit has paid for every slot replayed so far
+        for slot in list(self._slots):
+            promise = self._promises.get(slot.owner)
+            if promise is None or promise.slot is not slot or slot.end <= now:
+                continue  # already redeemable, or no longer anyone's
+            begin = max(ready, slot.start, now)
+            # The share of the slot not yet accrued, paid for at the full new limit.
+            owed = slot.cost * (slot.end - max(now, slot.start)) / (slot.end - slot.start)
+            end = max(now, slot.start) + owed / limits.limit_units_per_s
+            end = max(end, ready + owed / limits.limit_units_per_s)
+            if end <= slot.end + _EPS:
+                ready = slot.end
+            elif end - now > limits.max_wait_s:
+                self._drop(slot.owner, promise, now, LostPromise.REVOKED)
+            else:
+                # shortcut: the slot's accrual is re-spread over its new span from `begin`, so
+                # the immediate lane's spare is slightly understated while it is under way.
+                slot.start, slot.end, ready = min(begin, end), end, end
+                promise.not_before, promise.expires_at = end, end + limits.promise_window_s
+                promise.times_rescheduled += 1
+                promise.untold = True
+                heapq.heappush(
+                    self._expiries, (promise.expires_at, next(self._seq), slot.owner, promise)
+                )
 
     def _refill(self, now: Seconds) -> None:
         last = now if self._refilled_at is None else self._refilled_at

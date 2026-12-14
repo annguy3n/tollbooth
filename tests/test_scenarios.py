@@ -15,7 +15,7 @@ def _failed(result: ScenarioResult) -> list[str]:
 
 
 def test_the_scenarios_for_this_slice_exist() -> None:
-    assert {"fanout", "herd", "overload"} <= set(SCENARIOS)
+    assert {"fanout", "herd", "overload", "brownout"} <= set(SCENARIOS)
 
 
 @pytest.mark.parametrize("seed", FAST)
@@ -155,6 +155,20 @@ def test_clients_that_ignore_refusals_cost_capacity_but_break_no_promise() -> No
     assert next(c for c in blind.checks if c.id == "I3").passed
 
 
+@pytest.mark.parametrize("seed", FAST)
+def test_brownout_never_breaks_a_promise_silently(seed: int) -> None:
+    """S4a: the backend loses most of its capacity mid-run."""
+    result = run_scenario("brownout", seed)
+
+    assert _failed(result) == []
+    assert {"S4a", "I4"} <= {c.id for c in result.checks}
+    assert result.summary["stopped_early"] == 0
+    assert result.summary["silent_refusals"] == 0
+    assert result.summary["promises_moved_or_revoked"] > 0  # the drop really bit
+    assert result.summary["limit_at_end_units_per_s"] < result.summary["capacity_after_units_per_s"]
+    assert result.refusals_by_kind.get("capacity_reduced", 0) > 0
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("seed", REST)
 def test_all_criteria_hold_over_the_remaining_seeds(seed: int) -> None:
@@ -162,3 +176,4 @@ def test_all_criteria_hold_over_the_remaining_seeds(seed: int) -> None:
     test_fanout_holds_the_budget_criteria(seed)
     test_herd_keeps_every_promise_without_overloading_the_backend(seed)
     test_overload_keeps_the_backend_useful_at_three_times_capacity(seed)
+    test_brownout_never_breaks_a_promise_silently(seed)

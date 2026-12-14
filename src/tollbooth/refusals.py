@@ -12,6 +12,7 @@ class Kind(StrEnum):
 
     RATE_LIMITED = "rate_limited"
     TOO_EARLY = "too_early"
+    CAPACITY_REDUCED = "capacity_reduced"
     OVERLOADED = "overloaded"
     BUDGET_EXHAUSTED = "budget_exhausted"
     COST_TOO_LARGE = "cost_too_large"
@@ -100,7 +101,10 @@ def _refusal(
     elif lost.why is LostPromise.FORFEITED:
         preface = "You asked for more than your reservation covered, so it was released. "
     else:
-        preface = f"Your earlier reservation no longer stands ({lost.why}). "
+        preface = (
+            "Your earlier reservation was withdrawn: the limit was cut and your slot could no "
+            "longer be kept within the longest wait. "
+        )
     return Refusal(
         kind,
         preface + message,
@@ -230,6 +234,33 @@ def too_early(
         remaining_wait,
         RetryKind.PROMISE,
         (_WAIT_AND_RESEND,),
+        retry_before_s=remaining_window,
+    )
+
+
+def capacity_reduced(
+    cost: int,
+    remaining_wait: Seconds,
+    remaining_window: Seconds,
+    limit: float,
+    times_rescheduled: int,
+) -> Refusal:
+    steps: tuple[NextStep, ...] = (_WAIT_AND_RESEND,)
+    if times_rescheduled > 1:  # a backend that keeps shrinking: offer a way out of the loop
+        steps = (
+            *steps,
+            NextStep("narrow_query", "A cheaper query needs a shorter slot and may fit sooner."),
+            NextStep("report_upward", "If the work is urgent, tell the parent agent."),
+        )
+    return _refusal(
+        Kind.CAPACITY_REDUCED,
+        f"The backend slowed down, so the limit was cut to {limit:g} units/s and your slot "
+        f"moved. You kept your place in line; it now opens in {remaining_wait:.2f} s. "
+        f"{_RESERVED}",
+        {"cost": cost, "limit_units_per_s": limit, "times_rescheduled": times_rescheduled},
+        remaining_wait,
+        RetryKind.PROMISE,
+        steps,
         retry_before_s=remaining_window,
     )
 

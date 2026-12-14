@@ -5,11 +5,11 @@ import httpx
 import pytest
 from fake_clock import FakeClock
 
-from tollbooth.api import RefusalOut, create_app
+from tollbooth.api import _STATUS, RefusalOut, create_app
 from tollbooth.backend import InstantBackend, Ran
 from tollbooth.errors import TransportError
 from tollbooth.gate import Limits
-from tollbooth.refusals import RetryKind
+from tollbooth.refusals import Kind, RetryKind
 
 AMPLE = Limits(limit_units_per_s=1e6, burst_units=1e6)  # capacity never binds
 
@@ -306,3 +306,7 @@ async def test_scenario_list_and_bad_requests(client: httpx.AsyncClient) -> None
     assert too_big.status_code == 422
     assert (small.status_code, small.json()["summary"]["agents"]) == (200, 50)
     assert small.json()["baseline"] is not None
+
+
+def test_every_refusal_kind_has_an_http_status() -> None:
+    assert set(_STATUS) == set(Kind)

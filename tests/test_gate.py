@@ -262,13 +262,13 @@ def test_a_new_limit_applies_to_new_promises_and_breaks_no_existing_one() -> Non
     gate.decide(0.0, task, "a", 2)
     before = _refused(gate.decide(0.0, task, "b", 7))
 
-    gate.set_limit(0.0, 5.0)
+    gate.set_limit(0.0, 7.0)  # one cut: 0.7 x the old limit
     after = _refused(gate.decide(0.0, task, "c", 7))
 
-    assert gate.limit == 5.0
+    assert gate.limit == 7.0
     assert before.retry_after_s == pytest.approx(1.0)
-    assert after.retry_after_s == pytest.approx(1.0 + 7 / 3.5)  # behind b, at 0.7 x 5 units/s
-    assert after.numbers["limit_units_per_s"] == 5.0
+    assert after.retry_after_s == pytest.approx(1.0 + 7 / 4.9)  # behind b, at 0.7 x 7 units/s
+    assert after.numbers["limit_units_per_s"] == 7.0
     assert isinstance(gate.decide(1.0, task, "b", 7), Hold)
 
 
@@ -285,3 +285,81 @@ def test_expired_promises_are_swept_in_any_order_of_expiry() -> None:
     assert ledger.snapshot(task).held == 2 + 7
     late = _refused(gate.decide(8.5, task, "b", 7))
     assert late.lost_promise is LostPromise.EXPIRED
+
+
+def _two_promises(limits: Limits = LIMITS) -> tuple[Gate, Ledger, str]:
+    """a runs on the burst; b is promised the slot ending at 1 s and c the one ending at 2 s."""
+    gate, ledger, task = _gate(limits=limits)
+    gate.decide(0.0, task, "a", 2)
+    gate.decide(0.0, task, "b", 7)
+    gate.decide(0.0, task, "c", 7)
+    return gate, ledger, task
+
+
+def test_a_cut_deeper_than_the_headroom_moves_promises_and_says_so() -> None:
+    """I4: the owner learns on its next contact, with a new time that is again a promise."""
+    gate, ledger, task = _two_promises()
+
+    gate.set_limit(0.0, 4.9)  # two cuts' worth: 7 units now take 7 / 4.9 s each
+    told = _refused(gate.decide(1.0, task, "b", 7))  # b comes back at its old time
+
+    assert told.kind is Kind.CAPACITY_REDUCED
+    assert told.retry_after_kind is RetryKind.PROMISE
+    assert told.retry_after_s == pytest.approx(7 / 4.9 - 1.0)
+    assert told.retry_before_s == pytest.approx(7 / 4.9 - 1.0 + 5.0)
+    assert told.numbers["times_rescheduled"] == 1
+    assert told.numbers["limit_units_per_s"] == 4.9
+    assert ledger.snapshot(task).held == 2 + 7 + 7  # nothing was released
+    assert _refused(gate.decide(1.1, task, "b", 7)).kind is Kind.TOO_EARLY  # told once
+    assert isinstance(gate.decide(7 / 4.9, task, "b", 7), Hold)
+    # c kept its place in line behind b and is admitted at its new time without a detour.
+    assert _refused(gate.decide(2.0, task, "c", 7)).retry_after_s == pytest.approx(14 / 4.9 - 2.0)
+    assert isinstance(gate.decide(14 / 4.9, task, "c", 7), Hold)
+
+
+def test_one_cut_and_a_raise_move_nothing() -> None:
+    gate, _, task = _two_promises()
+
+    gate.set_limit(0.0, 7.0)  # one cut: exactly what the headroom covers
+    gate.set_limit(0.0, 12.0)
+
+    assert _refused(gate.decide(0.5, task, "b", 7)).kind is Kind.TOO_EARLY
+    assert isinstance(gate.decide(1.0, task, "b", 7), Hold)
+    assert isinstance(gate.decide(2.0, task, "c", 7), Hold)
+
+
+def test_a_moved_promise_expires_at_its_new_time_not_its_old_one() -> None:
+    gate, ledger, task = _two_promises()
+    gate.set_limit(0.0, 4.9)  # b: slot now ends at 1.43 s, window closes at 6.43 s
+
+    gate.sweep(6.2)  # past the old expiry of 6 s
+    assert ledger.snapshot(task).held == 2 + 7 + 7
+    gate.sweep(6.6)
+    assert ledger.snapshot(task).held == 2 + 7
+
+
+def test_a_promise_that_cannot_be_kept_within_the_longest_wait_is_revoked() -> None:
+    gate, ledger, task = _two_promises(Limits(10.0, 2.0, max_wait_s=3.0, promise_window_s=5.0))
+
+    gate.set_limit(0.0, 1.0)  # 7 units would now take 7 s: past the 3 s cap
+    assert ledger.snapshot(task).held == 2  # both holds were released at once
+    back = _refused(gate.decide(1.0, task, "b", 2))
+
+    assert back.lost_promise is LostPromise.REVOKED
+    assert "limit was cut" in back.message
+    assert back.retry_after_kind is RetryKind.PROMISE  # it queues again, for what now fits
+
+
+def test_each_reschedule_is_counted() -> None:
+    gate, _, task = _two_promises()
+    gate.set_limit(0.0, 4.9)
+    gate.set_limit(0.0, 3.5)
+
+    told = _refused(gate.decide(1.0, task, "b", 7))
+
+    assert told.numbers["times_rescheduled"] == 2
+    assert [s.action for s in told.next_steps] == [
+        "wait_then_retry",
+        "narrow_query",
+        "report_upward",
+    ]

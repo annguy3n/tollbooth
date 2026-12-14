@@ -270,7 +270,9 @@ engine schedules it as an event.
 - `overload` (S3): arrivals climb over 10 s to 3x backend capacity and hold; clients wait as
   told **[decided]**; measured from 15 s. `blind_pct` is a knob that makes a share of clients
   ignore refusals. Run again with nothing in front of the backend for comparison.
-- `brownout` and `outage` (S4): capacity drops mid-run; the backend fails, then recovers.
+- `brownout` (S4a): arrivals hold at 1.5x capacity; at 15 s the backend drops to 40 units/s.
+  A moved slot is requoted at the full new limit, so it has no headroom against a further cut.
+- `outage` (S4b): the backend fails, then recovers.
 
 Each run returns a timeline, summary numbers, and the criteria and invariant checks with pass
 or fail.
@@ -319,7 +321,7 @@ simulated backend's parameters or reset the demo.
 - Tests: determinism (I7); fault injection for hang, timeout, disconnect and backend error;
   one test that a deliberately broken core makes the checker fail.
 
-Order **[decided 2026-12-14]**: 5A, 4A, 4B, 4C, 4D, 5B. Slices 4 and 5 are each
+Order **[decided 2026-12-14]**: 5A, 4A, 4B, 4D, 4C, 5B (caps before outage: the service is public and unbounded until they exist). Slices 4 and 5 are each
 split so that something a reviewer can open exists early and the outage work comes last.
 
 ### Slice 5A: thin dashboard

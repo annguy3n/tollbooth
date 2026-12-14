@@ -11,7 +11,7 @@ import math
 import random
 from collections import Counter
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 from tollbooth.backend import BackendModel, BackendParams, Outcome
@@ -533,6 +533,80 @@ def _overload_unprotected(
     }
 
 
+_DROP_AT_S: Seconds = 15.0  # brownout: when the backend loses capacity
+
+
+def _brownout(seed: int, params: dict[str, int], gate_factory: GateFactory) -> ScenarioResult:
+    duration, after = 40.0, float(params["capacity_after"])
+    backend = BackendParams(estimate_error=0.0)
+    capacity = backend.capacity_units_per_s
+    world = _World(seed, gate_factory, Limits(), backend)
+    task = world.ledger.create(10**9).task_id
+    tally: Counter[str] = Counter()
+    ids = itertools.count()
+
+    def drop() -> None:
+        world.model.params = replace(backend, capacity_units_per_s=after)
+
+    def attempt(agent: str, on_promise: bool) -> None:
+        refusal = world.call(task, agent, 1, lambda outcome: None)
+        tally["promise_returns"] += on_promise
+        if refusal is None:
+            tally["promise_kept"] += on_promise
+            return
+        told = refusal.kind is Kind.CAPACITY_REDUCED or refusal.lost_promise is not None
+        tally["told"] += told
+        tally["silent"] += on_promise and not told
+        if refusal.retry_after_kind is RetryKind.PROMISE and refusal.retry_after_s is not None:
+            back = world.now + refusal.retry_after_s + world.late()
+            world.at(back, partial(attempt, agent, True))
+        else:
+            tally["shed"] += 1
+
+    def arrive() -> None:
+        world.offered[int(world.now)] += 1
+        attempt(f"c{next(ids)}", False)
+
+    world.at(_DROP_AT_S, drop)
+    _arrivals(world, world.rng, 1.5 * capacity, 1.5 * capacity, duration)(arrive)
+    world.run()
+
+    limit_before = world._limit_at.get(int(_DROP_AT_S) - 1, world.controller.limit)
+    limit_end = world._limit_at.get(int(duration), world.controller.limit)
+    checks = (
+        Check(
+            "S4a",
+            "In a brownout no promise is broken silently, and the limit is cut to below what "
+            "the backend can now handle.",
+            tally["silent"] == 0 and limit_end < after,
+            f"{tally['silent']} silent refusals of clients returning on a promise; the limit "
+            f"went from {limit_before:.0f} to {limit_end:.0f} units/s against a capacity of "
+            f"{after:g}",
+        ),
+        Check(
+            "I4",
+            "A client whose promise was moved or withdrawn is told so on its next contact.",
+            tally["promise_kept"] + tally["told"] >= tally["promise_returns"],
+            f"of {tally['promise_returns']} returns on a promise, {tally['promise_kept']} were "
+            f"admitted and {tally['told']} were told their slot had moved or been withdrawn",
+        ),
+    )
+    summary: dict[str, Number] = {
+        "capacity_before_units_per_s": capacity,
+        "capacity_after_units_per_s": after,
+        "limit_before_drop_units_per_s": round(limit_before, 1),
+        "limit_at_end_units_per_s": round(limit_end, 1),
+        "returns_on_promise": tally["promise_returns"],
+        "admitted_on_return": tally["promise_kept"],
+        "promises_moved_or_revoked": tally["told"],
+        "silent_refusals": tally["silent"],
+        "clients_turned_away": tally["shed"],
+        "backend_timeouts": world.model.timeouts,
+        "requests_total": world.requests,
+    }
+    return world.result("brownout", seed, params, checks, summary)
+
+
 SCENARIOS: dict[str, Scenario] = {
     "fanout": Scenario(
         "Subagents share one task budget and all start at once. Each keeps calling (1 to 10 "
@@ -564,6 +638,13 @@ SCENARIOS: dict[str, Scenario] = {
             "duration_s": Param(40, 20, 40, "Simulated seconds of arrivals."),
         },
         _overload,
+    ),
+    "brownout": Scenario(
+        "Arrivals hold at 1.5x the backend's capacity and clients wait as told. At 15 s the "
+        "backend loses most of its capacity. The feedback loop cuts the limit; promises that "
+        "no longer fit are moved or withdrawn, and their owners are told on their next contact.",
+        {"capacity_after": Param(40, 20, 80, "Backend capacity after the drop, in units/s.")},
+        _brownout,
     ),
 }
 
