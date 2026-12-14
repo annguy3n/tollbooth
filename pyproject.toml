@@ -5,7 +5,11 @@ description = "Prototype"
 readme = "README.md"
 requires-python = ">=3.12"
 # Add runtime deps when first needed: `uv add pydantic` at the first trust boundary, etc.
-dependencies = []
+dependencies = [
+    "fastapi>=0.168.1",
+    "pydantic>=2.14.4",
+    "uvicorn>=0.57.0",
+]
 
 [project.scripts]
 tollbooth = "tollbooth:main"
@@ -19,6 +23,7 @@ module-name = "tollbooth"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "mypy",
     "pytest",
     "pytest-asyncio",

@@ -7,3 +7,11 @@ class TollboothError(Exception):
 
 class TransportError(TollboothError):
     """An injected I/O transport failed."""
+
+
+class TaskNotFound(TollboothError):
+    """No task has this id (never created, or evicted)."""
+
+
+class UnknownHold(TollboothError):
+    """The hold was already released, or never existed: a hold is released exactly once."""
