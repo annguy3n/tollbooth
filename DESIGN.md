@@ -83,52 +83,38 @@ simulated time. Each scenario run builds its own copy of the core and shares not
 live service.
 
 ```mermaid
-flowchart TB
-    agents["Agents: subagents of a task"]
-    reviewer["Reviewer's browser"]
+flowchart LR
+    agents(["Agents"])
+    reviewer(["Reviewer's browser"])
 
-    subgraph process["One process on Render: state in memory"]
-        api["api.py: FastAPI, request and response models, HTTP status per kind"]
-        dash["dashboard.html: scenario tabs, charts"]
+    subgraph process["One process on Render, state in memory"]
+        direction LR
+        api["api.py<br/>FastAPI, /docs,<br/>dashboard.html"]
+        svc["service.py<br/>Admission.call<br/>(real time, Clock)"]
+        scen["scenarios.py<br/>event loop, 5 scenarios<br/>(simulated time, seed)"]
 
-        subgraph live["Live path, real time through Clock"]
-            svc["service.py: Admission.call, the only async path"]
-            sim["backend.py: SimulatedBackend, sleeps on the clock"]
+        subgraph core["Admission core: synchronous, takes now"]
+            direction TB
+            gate["gate.py<br/>two lanes, promises"]
+            ledger["ledger.py<br/>budgets, holds, caps"]
+            loop["controller.py<br/>feedback loop"]
+            breaker["outage.py<br/>outage block"]
+            loop -.->|"new limit"| gate
+            breaker -.->|"revoke promises"| gate
+            gate --> ledger
         end
 
-        subgraph core["Admission core: synchronous, takes now, never reads a clock"]
-            ledger["ledger.py: budgets, holds, caps, eviction"]
-            gate["gate.py: two lanes, promises"]
-            loop["controller.py: feedback loop, sets the limit"]
-            breaker["outage.py: outage block, health check"]
-            refusals["refusals.py: kinds, one refusal schema"]
-        end
-
-        subgraph simulated["Scenario path, simulated time from a seed"]
-            scen["scenarios.py: event loop, five scenarios, checks"]
-        end
-
-        model["backend.py: BackendModel, latency = unloaded / (1 - utilization)"]
+        model["backend.py<br/>simulated backend"]
     end
 
-    agents -->|"POST /v1/tasks, POST /v1/tasks/{id}/calls"| api
-    reviewer -->|"GET /, /docs"| api
-    reviewer -->|"POST /v1/scenarios/{name}/run"| api
-    api --> dash
+    agents -->|"tasks, calls"| api
+    reviewer -->|"dashboard, scenario runs"| api
     api --> svc
-    api -->|"worker thread, at most 2 runs"| scen
-    svc --> ledger
-    svc --> gate
-    svc --> loop
-    svc --> breaker
-    svc -->|"run(cost), 5 s timeout"| sim
-    sim --> model
-    scen -->|"its own core per run"| core
+    api -->|"worker thread"| scen
+    svc --> core
+    scen -->|"own copy per run"| core
+    svc -->|"run, 5 s timeout"| model
     scen --> model
-    gate --> ledger
-    gate --> refusals
-    loop -.->|"new limit"| gate
-    breaker -.->|"revoke all promises"| gate
 ```
 
 Solid arrows are calls. Dotted arrows are effects the service (or the scenario engine) carries
@@ -214,33 +200,36 @@ revoked; every exit releases the hold exactly once (I2).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Deciding: POST calls
-
-    Deciding --> Refused: budget_exhausted, cost_too_large, too_many_agents, overloaded, too_many_in_flight, backend_unavailable
-    Deciding --> Running: a token is free in the immediate lane, budget held
-    Deciding --> Promised: rate_limited, a slot and the budget are held
-
-    Promised --> Promised: back early, too_early, same promise
-    Promised --> Moved: the limit is cut and the slot is no longer on time
-    Moved --> Promised: next contact is told capacity_reduced, with the new time
-    Promised --> Running: back inside the window, redeemed
-    Moved --> Running: back inside the new window, redeemed
-    Promised --> Lost: window closed, expired
-    Promised --> Lost: asked for more than promised, forfeited
-    Promised --> Lost: cut pushes the slot past max_wait_s, revoked
-    Promised --> Lost: outage block trips, revoked
-    Moved --> Lost: expired or revoked the same way
-
-    Lost --> Deciding: next contact is a new request and is told lost_promise, once
-
-    Running --> Settled: finished, charged what it consumed
-    Running --> Settled: reached its hold, estimate_exceeded, charged the hold
-    Running --> Settled: failed or timed out, backend_failed, charged nothing
-    Running --> Settled: cancelled, charged nothing
-
+    direction LR
+    [*] --> Deciding
+    Deciding --> Refused: refused outright
+    Deciding --> Running: admitted now
+    Deciding --> Promised: rate_limited
+    Promised --> Promised: too_early
+    Promised --> Moved: limit cut
+    Moved --> Promised: told capacity_reduced
+    Promised --> Running: redeemed
+    Moved --> Running: redeemed
+    Promised --> Lost: expired, forfeited, revoked
+    Moved --> Lost: expired, revoked
+    Lost --> Deciding: told lost_promise
+    Running --> Settled
     Refused --> [*]
     Settled --> [*]
 ```
+
+| Transition | When | Budget hold |
+|---|---|---|
+| Deciding to Refused | `budget_exhausted`, `cost_too_large`, `too_many_agents`, `overloaded`, `too_many_in_flight`, `backend_unavailable` | None taken, or released at once |
+| Deciding to Running | A token is free in the immediate lane | Taken |
+| Deciding to Promised | No token free and the wait fits inside `max_wait_s` | Taken, with a slot |
+| Promised to Promised | Back before the slot opens | Kept |
+| Promised to Moved | A cut leaves the slot no longer on time; it gets a later time | Kept |
+| Moved to Promised | The owner's next contact, if still early, is told the new time once | Kept |
+| Promised or Moved to Running | Back inside the window | Kept (swapped for a smaller one if less is asked) |
+| Promised or Moved to Lost | Window closed (`expired`); asked for more than promised (`forfeited`); a cut pushes the slot past `max_wait_s`, or the outage block trips (`revoked`) | Released |
+| Lost to Deciding | The owner's next contact is a new request and is told why, once | None |
+| Running to Settled | Finished: charged what it consumed. Reached its hold: `estimate_exceeded`, charged the hold. Failed, timed out or cancelled: charged nothing | Released |
 
 `Lost` holds nothing: the budget hold and the slot are released when the promise is lost, and
 only a note remains so the owner can be told. `Moved` is a promise like any other, flagged
