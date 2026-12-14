@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tollbooth</title>
+<style>
+  :root {
+    --plane: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --rule: #e4e4e4;
+    --series: #257de0; --series-muted: #84b9f3; --good: #008a17; --critical: #dc3c3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --plane: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --rule: #333333;
+      --series: #338ced; --series-muted: #1757ac; --good: #0aac23; --critical: #eb6263;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--plane); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 24px; margin: 0; }
+  h2 { font-size: 17px; margin: 0 0 4px; }
+  h3 { font-size: 14px; margin: 16px 0 2px; }
+  p { margin: 4px 0 12px; }
+  .sub, .note { color: var(--ink2); }
+  .note { font-size: 13px; margin: 0 0 8px; }
+  a { color: var(--series); }
+  section { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px;
+    padding: 16px; margin-top: 16px; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+  label { display: grid; gap: 2px; font-size: 13px; color: var(--ink2); }
+  input, select, button { font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--rule); border-radius: 6px; padding: 6px 10px; }
+  input[type=number] { width: 110px; }
+  button { cursor: pointer; border-color: var(--series); }
+  button.primary { background: var(--series); color: #ffffff; }
+  button:disabled { opacity: .5; cursor: wait; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--rule);
+    vertical-align: top; }
+  th { color: var(--ink2); font-weight: 500; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .verdict { font-weight: 600; white-space: nowrap; }
+  .pass { color: var(--good); } .fail { color: var(--critical); }
+  pre { background: var(--plane); border: 1px solid var(--rule); border-radius: 6px;
+    padding: 10px; overflow: auto; font-size: 12.5px; max-height: 340px; margin: 6px 0 0; }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { fill: var(--ink2); font-size: 11px; }
+  .chart { position: relative; }
+  .tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--surface);
+    padding: 4px 8px; border-radius: 4px; font-size: 12px; white-space: nowrap; display: none; }
+  details summary { cursor: pointer; color: var(--ink2); font-size: 13px; margin-top: 8px; }
+  #error { color: var(--critical); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Tollbooth</h1>
+  <p class="sub">Admission control that agents can reason about: budgets shared across
+    subagents, waits that are promises, and refusals a model can act on.
+    The API reference is at <a href="/docs">/docs</a>.</p>
+
+  <section>
+    <h2>Run a scenario</h2>
+    <p class="note">A scenario replays a stress case in simulated time against the real admission
+      core and a simulated backend, then checks the design's success criteria. The same seed
+      always gives the same result.</p>
+    <div class="row" id="controls">
+      <label>Scenario <select id="scenario"></select></label>
+      <label>Seed <input id="seed" type="number" min="0" value="1"></label>
+      <span class="row" id="params"></span>
+      <button class="primary" id="run">Run</button>
+    </div>
+    <p class="note" id="about" style="margin-top:10px"></p>
+    <p id="error" role="alert"></p>
+  </section>
+
+  <div id="result" hidden>
+    <section>
+      <h2>Success criteria</h2>
+      <table><thead><tr><th>Check</th><th>Claim</th><th>Result</th><th>Observed</th></tr></thead>
+        <tbody id="checks"></tbody></table>
+    </section>
+
+    <section>
+      <h2 id="numbers-title">Numbers</h2>
+      <p class="note" id="numbers-note"></p>
+      <table><thead id="numbers-head"></thead><tbody id="numbers"></tbody></table>
+    </section>
+
+    <section>
+      <h2>What happened, second by second</h2>
+      <p class="note">Simulated time. Hover a bar for its value.</p>
+      <div class="grid2">
+        <div><h3>Units admitted per second</h3><div class="chart" id="chart-admitted"></div></div>
+        <div><h3>Calls refused per second</h3><div class="chart" id="chart-refused"></div></div>
+      </div>
+      <details><summary>Show as a table</summary>
+        <table><thead><tr><th class="num">Second</th><th class="num">Units admitted</th>
+          <th class="num">Calls refused</th></tr></thead><tbody id="timeline"></tbody></table>
+      </details>
+    </section>
+
+    <section>
+      <h2>Refusals the agents received</h2>
+      <p class="note">The first refusal of each kind in this run, exactly as an agent gets it.</p>
+      <table><thead><tr><th>Kind</th><th class="num">Count</th></tr></thead>
+        <tbody id="kinds"></tbody></table>
+      <div id="samples"></div>
+    </section>
+  </div>
+
+  <section>
+    <h2>Try the live service</h2>
+    <p class="note">Create a task with a budget, then send calls under it. Calls run on the
+      simulated backend. Send a cost above 5 to get a promise; spend the budget to see
+      <code>budget_exhausted</code>.</p>
+    <div class="row">
+      <label>Budget (units) <input id="budget" type="number" min="1" value="50"></label>
+      <button id="new-task">Create task</button>
+      <label>Agent <input id="agent" value="worker-1" size="10"></label>
+      <label>Cost (units) <input id="cost" type="number" min="1" value="8"></label>
+      <button id="call" disabled>Send call</button>
+    </div>
+    <p class="note" id="live-status" style="margin-top:10px">No task yet.</p>
+    <pre id="live-out" hidden></pre>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {}, ...kids) {
+  const node = tag === "svg" || attrs.svg ? document.createElementNS(SVG, tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "svg") continue;
+    if (k === "text") node.textContent = v; else node.setAttribute(k, v);
+  }
+  node.append(...kids);
+  return node;
+}
+const pretty = (key) => key.replace(/_/g, " ").replace(/ pct$/, " (%)").replace(/ s$/, " (s)");
+const fmt = (v) => (typeof v === "number" ? v.toLocaleString("en-US") : String(v));
+async function api(method, path, body) {
+  const response = await fetch(path, {
+    method, headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+let scenarios = [];
+function showParams() {
+  const chosen = scenarios.find((s) => s.name === $("scenario").value);
+  $("about").textContent = chosen.description;
+  $("params").replaceChildren(...Object.entries(chosen.params).map(([key, p]) =>
+    el("label", { text: `${pretty(key)} (${p.low} to ${p.high})`, title: p.description },
+      el("input", { type: "number", min: p.low, max: p.high, value: p.default, "data-param": key }))));
+}
+
+function barChart(host, values, unit) {
+  const W = 480, H = 190, L = 40, R = 8, T = 10, B = 24;
+  const top = Math.max(1, ...values), n = values.length;
+  const slot = (W - L - R) / n, bar = Math.max(1, Math.min(24, slot - 2));
+  const y = (v) => T + (H - T - B) * (1 - v / top);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
+    "aria-label": `${unit} for each of ${n} simulated seconds; the largest value is ${top}` });
+  for (const tick of [0, top / 2, top]) {
+    svg.append(
+      el("line", { svg: 1, x1: L, x2: W - R, y1: y(tick), y2: y(tick), stroke: "var(--rule)" }),
+      el("text", { svg: 1, x: L - 6, y: y(tick) + 4, "text-anchor": "end", text: fmt(Math.round(tick)) }));
+  }
+  const every = Math.max(1, Math.ceil(n / 8));
+  const tip = el("div", { class: "tip" });
+  values.forEach((v, i) => {
+    const x = L + i * slot;
+    const mark = el("rect", { svg: 1, x: x + (slot - bar) / 2, y: y(v), width: bar,
+      height: Math.max(0, y(0) - y(v)), rx: Math.min(3, bar / 2), fill: "var(--series)" });
+    const hit = el("rect", { svg: 1, x, y: T, width: slot, height: H - T - B, fill: "transparent" });
+    hit.addEventListener("mouseenter", () => {
+      mark.setAttribute("fill", "var(--series-muted)");
+      tip.textContent = `second ${i}: ${fmt(v)} ${unit}`;
+      tip.style.display = "block";
+      tip.style.left = `${Math.min(70, (x / W) * 100)}%`;
+      tip.style.top = "0";
+    });
+    hit.addEventListener("mouseleave", () => {
+      mark.setAttribute("fill", "var(--series)");
+      tip.style.display = "none";
+    });
+    svg.append(mark, hit);
+    if (i % every === 0) {
+      svg.append(el("text", { svg: 1, x: x + slot / 2, y: H - 8, "text-anchor": "middle", text: `${i} s` }));
+    }
+  });
+  host.replaceChildren(svg, tip);
+}
+
+function render(result) {
+  $("checks").replaceChildren(...result.checks.map((c) => el("tr", {},
+    el("td", { text: c.id }), el("td", { text: c.claim }),
+    el("td", { class: `verdict ${c.passed ? "pass" : "fail"}`, text: c.passed ? "✓ Pass" : "✗ Fail" }),
+    el("td", { text: c.observed }))));
+
+  const base = result.baseline;
+  $("numbers-title").textContent = base ? "Tollbooth against a plain rate limiter" : "Numbers";
+  $("numbers-note").textContent = base
+    ? "The plain limiter has the same limit and burst, but its Retry-After is only a hint: nothing is reserved for the caller."
+    : "";
+  $("numbers-head").replaceChildren(el("tr", {}, el("th", { text: "Measure" }),
+    el("th", { class: "num", text: base ? "Tollbooth" : "Value" }),
+    ...(base ? [el("th", { class: "num", text: "Plain limiter" })] : [])));
+  $("numbers").replaceChildren(...Object.entries(result.summary).map(([key, value]) => el("tr", {},
+    el("td", { text: pretty(key) }), el("td", { class: "num", text: fmt(value) }),
+    ...(base ? [el("td", { class: "num", text: key in base ? fmt(base[key]) : "" })] : []))));
+
+  barChart($("chart-admitted"), result.timeline.map((b) => b.admitted_units), "units admitted");
+  barChart($("chart-refused"), result.timeline.map((b) => b.refused_calls), "calls refused");
+  $("timeline").replaceChildren(...result.timeline.map((b) => el("tr", {},
+    el("td", { class: "num", text: b.t }), el("td", { class: "num", text: fmt(b.admitted_units) }),
+    el("td", { class: "num", text: fmt(b.refused_calls) }))));
+
+  $("kinds").replaceChildren(...Object.entries(result.refusals_by_kind).map(([kind, count]) =>
+    el("tr", {}, el("td", { text: kind }), el("td", { class: "num", text: fmt(count) }))));
+  $("samples").replaceChildren(...result.samples.flatMap((sample) => [
+    el("h3", { text: sample.kind }), el("pre", { text: JSON.stringify(sample, null, 2) })]));
+  $("result").hidden = false;
+}
+
+async function run() {
+  const params = {};
+  for (const input of document.querySelectorAll("[data-param]")) {
+    params[input.dataset.param] = Number(input.value);
+  }
+  $("run").disabled = true;
+  $("error").textContent = "";
+  try {
+    const { status, body } = await api("POST", `/v1/scenarios/${$("scenario").value}/run`,
+      { seed: Number($("seed").value), params });
+    if (status === 200) render(body);
+    else $("error").textContent = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+  } catch (err) {
+    $("error").textContent = `The request failed: ${err.message}`;
+  } finally {
+    $("run").disabled = false;
+  }
+}
+
+let taskId = null;
+function showLive(status, body) {
+  if (body.task) body = { ...body };
+  $("live-out").textContent = `HTTP ${status}\n${JSON.stringify(body, null, 2)}`;
+  $("live-out").hidden = false;
+}
+async function refreshTask() {
+  const { body } = await api("GET", `/v1/tasks/${taskId}`);
+  $("live-status").textContent =
+    `Task ${taskId}: ${body.spent} spent, ${body.held} reserved, ${body.remaining} of ${body.budget} units remaining.`;
+}
+$("new-task").addEventListener("click", async () => {
+  const { status, body } = await api("POST", "/v1/tasks", { budget: Number($("budget").value) });
+  showLive(status, body);
+  if (status === 201) { taskId = body.task_id; $("call").disabled = false; await refreshTask(); }
+});
+$("call").addEventListener("click", async () => {
+  $("call").disabled = true;
+  try {
+    const { status, body } = await api("POST", `/v1/tasks/${taskId}/calls`,
+      { agent_id: $("agent").value, cost: Number($("cost").value) });
+    showLive(status, body);
+    await refreshTask();
+  } finally {
+    $("call").disabled = false;
+  }
+});
+
+$("scenario").addEventListener("change", showParams);
+$("run").addEventListener("click", run);
+(async () => {
+  scenarios = (await api("GET", "/v1/scenarios")).body;
+  $("scenario").replaceChildren(...scenarios.map((s) => el("option", { value: s.name, text: s.name })));
+  $("scenario").value = scenarios.some((s) => s.name === "herd") ? "herd" : scenarios[0].name;
+  showParams();
+  run();
+})();
+</script>
+</body>
+</html>

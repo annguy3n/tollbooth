@@ -3,10 +3,11 @@
 import math
 import random
 from dataclasses import asdict
+from importlib import resources
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Path, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from tollbooth.backend import Backend, BackendModel, BackendParams, SimulatedBackend
@@ -212,6 +213,7 @@ def create_app(
         backend = SimulatedBackend(BackendModel(BackendParams(), rng or random.Random()), clock)
     ledger = Ledger()
     admission = Admission(ledger, backend, clock, limits=limits)
+    dashboard = resources.files("tollbooth").joinpath("dashboard.html").read_text(encoding="utf-8")
     app = FastAPI(title="Tollbooth", version="0.1.0", description=DESCRIPTION)
     not_found: dict[int | str, dict[str, object]] = {
         404: {"model": NotFoundOut, "description": "No task with this id."}
@@ -222,8 +224,8 @@ def create_app(
         return JSONResponse({"detail": str(exc)}, status_code=404)
 
     @app.get("/", include_in_schema=False)
-    async def root() -> RedirectResponse:
-        return RedirectResponse("/docs")
+    async def root() -> HTMLResponse:
+        return HTMLResponse(dashboard)
 
     @app.get("/healthz", tags=["service"])
     async def healthz() -> dict[str, str]:

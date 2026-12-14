@@ -318,21 +318,37 @@ simulated backend's parameters or reset the demo.
 - Tests: determinism (I7); fault injection for hang, timeout, disconnect and backend error;
   one test that a deliberately broken core makes the checker fail.
 
-### Slice 4: stress (S3, S4)
+Order **[decided 2026-12-14, at 2 h 25 m of 5 h]**: 5A, 4A, 4B, 5B. Slices 4 and 5 are each
+split so that something a reviewer can open exists early and the outage work comes last.
 
-- Scope: the feedback loop, rescheduling on a cut, the outage block and health check,
-  `GET/PUT /v1/backend`, `DELETE /v1/tasks/{id}`, caps and eviction; `overload`, `brownout`,
-  `outage` scenarios.
-- Acceptance: S3 and S4 (a), (b) pass over 200 seeds; S2 still passes with the loop running.
-- Tests: loop and rescheduling unit tests; I4 and I8 tests; outage open and reopen.
+### Slice 5A: thin dashboard
 
-### Slice 5: dashboard
+- Scope: one static page at `/`, no build step: a scenario runner with the criteria table, the
+  comparison with the plain limiter, per-second charts and sample refusals; a try-it panel
+  showing raw responses from the live service.
+- Acceptance: a reviewer can see S1, S2 and S5 demonstrated without leaving the browser.
+- Tests: the page responds; manual browser check of the deployed URL.
 
-- Scope: one static page at `/`, no build step: live state (limit, bucket level, promises, task
-  ledgers per agent), backend controls, a try-it panel showing raw refusals, a scenario runner
-  with charts and the criteria table. Final deploy.
+### Slice 4A: feedback loop, overload and brownout (S3, S4a)
+
+- Scope: the feedback loop, rescheduling on a cut (`capacity_reduced`), the `overload` and
+  `brownout` scenarios, and the main degradation chart on the dashboard.
+- Acceptance: S3 and S4 (a) pass over 200 seeds; S2 still passes with the loop running.
+- Tests: loop and rescheduling unit tests; I4 tests.
+
+### Slice 4B: outage and caps (S4b)
+
+- Scope: the outage block and health check, the `outage` scenario, `DELETE /v1/tasks/{id}`,
+  caps and eviction.
+- Acceptance: S4 (b) passes over 200 seeds.
+- Tests: outage open and reopen; I8 tests at each cap.
+
+### Slice 5B: live controls
+
+- Scope: `GET/PUT /v1/backend` and, on the dashboard, live state (limit, bucket level,
+  promises, task ledgers per agent) and backend controls. Final deploy.
 - Acceptance: a reviewer can see S1 to S5 demonstrated without leaving the browser.
-- Tests: the page and the state endpoint respond; manual browser check of the deployed URL.
+- Tests: the state endpoint responds; manual browser check of the deployed URL.
 
 ## Later
 

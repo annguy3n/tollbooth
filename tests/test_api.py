@@ -112,7 +112,9 @@ async def test_docs_health_and_schema_are_served(client: httpx.AsyncClient) -> N
     assert (await client.get("/healthz")).json() == {"status": "ok"}
     assert (await client.get("/docs")).status_code == 200
     root = await client.get("/")
-    assert (root.status_code, root.headers["location"]) == (307, "/docs")
+    assert root.status_code == 200  # the dashboard: one static page, no build step
+    assert root.headers["content-type"].startswith("text/html")
+    assert "/v1/scenarios" in root.text and 'href="/docs"' in root.text
     schema = (await client.get("/openapi.json")).json()
     call_responses = schema["paths"]["/v1/tasks/{task_id}/calls"]["post"]["responses"]
     assert {"200", "409", "502"} <= set(call_responses)
