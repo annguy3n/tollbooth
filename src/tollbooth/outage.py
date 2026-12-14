@@ -59,9 +59,13 @@ class Breaker:
             self._next_check = -math.inf
 
     def record(
-        self, now: Seconds, *, ok: bool, probe: bool
+        self, now: Seconds, *, ok: bool, probe: bool, timed_out: bool = False
     ) -> Literal["blocked", "reopened"] | None:
-        """One backend call finished. Returns what changed, if anything."""
+        """One backend call finished. Returns what changed, if anything.
+
+        A timeout (`ok` false, `timed_out` true) is overload, which the feedback loop handles:
+        it never counts towards blocking. It is not an answer either, so it never reopens.
+        """
         if self._next_check is not None:
             if probe and ok:  # calls admitted before the block prove nothing either way
                 self._next_check = None
@@ -69,6 +73,7 @@ class Breaker:
                 self._failures = 0
                 return "reopened"
             return None
+        ok = ok or timed_out
         self._calls.append((now, ok))
         self._failures += not ok
         while self._calls[0][0] <= now - self._params.window_s:

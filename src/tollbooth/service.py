@@ -64,6 +64,7 @@ class Admission:
         return self._ledger.snapshot(task_id)
 
     async def call(self, task_id: str, agent_id: str, cost: int) -> CallResult:
+        self._ledger.require(task_id)  # unknown task: raise before it can use up a health check
         if self.in_flight >= self._max_in_flight:
             # Fail fast, before anything is reserved: no queue forms behind a full backend.
             return too_many_in_flight(self.in_flight, self._max_in_flight)
@@ -103,8 +104,7 @@ class Admission:
                 self._breaker.probe_unused()
         done = self._clock.monotonic()
         self._loop.completed(done - now)  # not reached on cancellation
-        # A timeout is overload, which the feedback loop handles; only a failed call counts here.
-        change = self._breaker.record(done, ok=failure is None or timed_out, probe=probing)
+        change = self._breaker.record(done, ok=failure is None, probe=probing, timed_out=timed_out)
         if change == "blocked":
             self._gate.revoke_all(done)
         task = self._ledger.snapshot(task_id)

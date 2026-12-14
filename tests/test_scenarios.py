@@ -1,12 +1,14 @@
 import itertools
+from functools import partial
 
 import pytest
 
+from tollbooth.backend import BackendParams
 from tollbooth.errors import BadScenario
-from tollbooth.gate import Gate
+from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Hold
 from tollbooth.refusals import Refusal, overloaded
-from tollbooth.scenarios import SCENARIOS, ScenarioResult, run_scenario
+from tollbooth.scenarios import SCENARIOS, ScenarioResult, _World, run_scenario
 
 FAST, REST = range(10), range(10, 200)  # the gate runs FAST; `pytest -m slow` runs the REST
 
@@ -236,3 +238,21 @@ def test_herd_cost_is_limited_to_the_range_the_promise_holds_in() -> None:
 def test_overload_says_why_its_target_is_65_percent_and_what_blind_clients_cost() -> None:
     about = SCENARIOS["overload"].description
     assert "65 %" in about and "hint instead of a promise" in about
+
+
+def test_calls_stopped_at_their_estimate_are_not_counted_as_completed_work() -> None:
+    world = _World(3, Gate, Limits(1e6, 1e6), BackendParams(estimate_error=0.9))
+    task = world.ledger.create(10**9).task_id
+    outcomes: list[tuple[int, str]] = []
+    for i in range(200):
+        world.at(i * 0.01, partial(_one_call, world, task, i, outcomes))
+    world.run()
+
+    statuses = {status for _, status in outcomes}
+    assert {"ok", "estimate_exceeded"} <= statuses  # the run really has both
+    assert sum(world.completed.values()) == sum(c for c, status in outcomes if status == "ok")
+
+
+def _one_call(world: _World, task: str, i: int, outcomes: list[tuple[int, str]]) -> None:
+    cost = 2 + i % 5
+    world.call(task, f"a{i}", cost, lambda outcome: outcomes.append((cost, outcome.status)))

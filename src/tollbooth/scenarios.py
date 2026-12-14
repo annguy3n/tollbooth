@@ -184,11 +184,14 @@ class _World(_Loop):
         def finish() -> None:
             self.ledger.settle(hold, outcome.consumed)
             self.controller.completed(outcome.duration_s)
-            if outcome.status in ("ok", "estimate_exceeded") and outcome.duration_s <= 1.0:
+            # Work the caller got: a call stopped at its estimate, failed or timed out is not.
+            if outcome.status == "ok" and outcome.duration_s <= 1.0:
                 self.completed[int(self.now)] += cost
-            # A timeout is overload, which the feedback loop handles; only a failure counts.
             failed = outcome.status == "failed"
-            change = self.breaker.record(self.now, ok=not failed, probe=probing)
+            timed_out = outcome.status == "timeout"
+            change = self.breaker.record(
+                self.now, ok=not failed and not timed_out, probe=probing, timed_out=timed_out
+            )
             if change is not None:
                 self.breaker_log.append((self.now, change))
             if change == "blocked":

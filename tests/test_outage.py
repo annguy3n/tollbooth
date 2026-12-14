@@ -4,7 +4,7 @@ import pytest
 from fake_clock import FakeClock
 
 from tollbooth.backend import Ran
-from tollbooth.errors import TransportError
+from tollbooth.errors import TaskNotFound, TransportError
 from tollbooth.gate import Gate, Limits
 from tollbooth.ledger import Ledger
 from tollbooth.outage import Breaker, OutageParams
@@ -169,3 +169,84 @@ async def test_a_cancelled_probe_hands_the_health_check_to_the_next_caller() -> 
     # No wait for another interval: the very next caller is the health check, and it succeeds.
     assert isinstance(await admission.call(task, "y", 1), Admitted)
     assert isinstance(await admission.call(task, "z", 1), Admitted)
+
+
+class _Scripted:
+    """Fails ten calls at once, then does whatever `then` says, taking `takes` seconds."""
+
+    def __init__(self, clock: FakeClock, then: str, takes: float = 0.0) -> None:
+        self.clock, self.then, self.takes, self.calls = clock, then, takes, 0
+
+    async def run(self, cost: int) -> Ran:
+        self.calls += 1
+        if self.calls <= 10:
+            raise TransportError("connection refused")
+        if self.then == "hang":
+            await asyncio.Event().wait()
+        await self.clock.sleep(self.takes)
+        if self.then == "fail":
+            raise TransportError("connection refused")
+        return Ran(cost)
+
+
+async def _blocked(then: str, takes: float = 0.0) -> tuple[Admission, Ledger, FakeClock, str]:
+    clock, ledger = FakeClock(), Ledger()
+    limits = Limits(limit_units_per_s=50.0, burst_units=1e6)
+    admission = Admission(
+        ledger, _Scripted(clock, then, takes), clock, limits=limits, outage=PARAMS
+    )
+    task = ledger.create(1000).task_id
+    for i in range(10):
+        await admission.call(task, f"a{i}", 1)
+    await clock.advance(2.0)
+    return admission, ledger, clock, task
+
+
+async def test_a_failed_probe_is_refunded_in_full_and_leaves_the_limit_alone() -> None:
+    admission, ledger, clock, task = await _blocked("fail", takes=3.0)  # slow, then fails
+    before = admission.limit
+
+    async with asyncio.TaskGroup() as tg:
+        probe = tg.create_task(admission.call(task, "x", 7))
+        await clock.advance(0)
+        assert ledger.snapshot(task).held == 7  # the probe is a real call with a real hold
+        await clock.advance(3.0)
+
+    refusal = probe.result()
+    assert isinstance(refusal, Refusal)
+    assert refusal.kind is Kind.BACKEND_UNAVAILABLE  # not backend_failed, not estimate_exceeded
+    task_now = ledger.snapshot(task)
+    assert (task_now.spent, task_now.held, task_now.remaining) == (0, 0, 1000)  # 100 % refunded
+    for _ in range(4):  # later checks close the loop's windows: slow failures cut nothing
+        async with asyncio.TaskGroup() as tg:
+            tg.create_task(admission.call(task, "x", 7))
+            await clock.advance(3.0)
+    assert admission.limit == before
+    assert ledger.snapshot(task).remaining == 1000
+
+
+async def test_a_probe_that_times_out_does_not_reopen_traffic() -> None:
+    admission, ledger, clock, task = await _blocked("hang")
+
+    async with asyncio.TaskGroup() as tg:
+        probe = tg.create_task(admission.call(task, "x", 1))
+        await clock.advance(5.0)  # the call timeout
+
+    refusal = probe.result()
+    assert isinstance(refusal, Refusal) and refusal.kind is Kind.BACKEND_UNAVAILABLE
+    assert ledger.snapshot(task).held == 0
+    async with asyncio.TaskGroup() as tg:
+        nxt = tg.create_task(admission.call(task, "y", 1))  # the next check is due: it probes
+        await clock.advance(0)
+        still = await admission.call(task, "z", 1)  # everyone else is still turned away
+        nxt.cancel()
+    assert isinstance(still, Refusal) and still.kind is Kind.BACKEND_UNAVAILABLE
+
+
+async def test_a_call_for_an_unknown_task_does_not_use_up_the_health_check() -> None:
+    admission, _, _, task = await _blocked("ok")
+
+    with pytest.raises(TaskNotFound):
+        await admission.call("t_nope", "x", 1)  # arrives exactly when the check is due
+
+    assert isinstance(await admission.call(task, "x", 1), Admitted)  # the check still happens
