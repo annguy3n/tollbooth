@@ -56,7 +56,7 @@ The owner's, in the owner's words, each with how this prototype treats it.
 |---|---|---|
 | A1 | A hosted URL can be live within the first 90 minutes | **Confirmed by spike (2026-12-14).** A minimal FastAPI container on a throwaway branch was live on Render's free tier, serving `/healthz` and `/docs`, 38 s after the service was created. Slice 1 still has to do it with the real app. |
 | A2 | The simulated backend is a fair model of a real one under load | **Accepted by the owner as modelled below; not confirmable here.** Parameters are visible so a reviewer can judge. |
-| A3 | Models act on structured refusals better than on bare errors (429) | **Supported by a small spike, not confirmed.** Haiku and Sonnet subagents, 6 one-shot situations, 2 runs each: a good next step in 24 of 24 with structured refusals and 8 of 24 with bare errors (0 of 8 on the two budget cases). Small sample, questionnaire rather than a real tool loop, scoring rules written by the agent. |
+| A3 | Models act on structured refusals better than on bare errors (429) | **Supported by a small spike, not confirmed.** Haiku and Sonnet subagents, 6 one-shot situations, 2 runs each: a good next step in 24 of 24 with structured refusals and 8 of 24 with bare errors (0 of 8 on the two budget cases). Small sample, questionnaire rather than a real tool loop, scoring rules written by the agent. Treated as supported, not confirmed **[decided]**; a proper LLM eval comes later. |
 | A4 | Models can wait if we give an appropriate `retry_after` | **Untested.** Scenarios model clients that wait and clients that do not. |
 | A5 | One instance is enough for the demo | **Untested** until deployed. Render's free tier sleeps when idle: the first request after that is slow and state is reset (accepted). |
 | A6 | We can give a reasonable up-front guesstimate of what a request will consume (for example from `EXPLAIN`: full table scan or not, size of the result) | **Assumed.** `cost` on every call is that guesstimate. The simulated backend draws actual consumption around it, with a visible error parameter. |
@@ -224,8 +224,9 @@ starts no tasks. The live service passes `clock.monotonic()`; expiry, the feedba
 outage check are evaluated lazily at the start of each operation. The scenario engine drives
 the same core from a discrete-event loop with a seeded `random.Random`, so simulated time needs
 no fake clock in `src/`. Spike: a 60 s ramp to 3x load (about 10,500 arrivals) took 11.2 s on
-`FakeClock` with one asyncio task per client and 0.03 s on a plain event loop, so scenarios
-must use the event loop to stay interactive.
+`FakeClock` with one asyncio task per client and 0.03 s on a plain event loop, so **[decided]** every scenario and every 200-seed test runs
+on the heap-based event loop, never on `FakeClock`. `FakeClock` is kept for the small ASGI
+concurrency tests in slices 1 and 2, which cover real asyncio interleavings in the FastAPI layer.
 
 **Simulated backend** **[decided: model accepted]**. Visible, editable parameters:
 
@@ -331,7 +332,8 @@ simulated backend's parameters or reset the demo.
   fanned-out task pushing another task's waits to `max_wait_s`.
 - Sub-budgets per subagent or a task tree: when a subagent starves its siblings in `fanout`.
 - A real MCP server in front of a real database: when A2 and A6 are tested for real.
-- Measuring model behavior on refusals (A3, A4): when an eval harness is available.
+- An LLM eval of model behavior on refusals (A3, A4), with a real tool loop and independent
+  trials: the owner will schedule it; the spike only supports A3.
 
 ## Open questions / risks
 
