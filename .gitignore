@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Tool caches
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Verification harness state (per-checkout, never commit)
+.verify_state*
+
+# Throwaway spike code (outside the gate, never committed)
+/spike/
+
+# Claude Code: local settings and worktrees of parallel sessions
+.claude/settings.local.json
+.claude/worktrees/

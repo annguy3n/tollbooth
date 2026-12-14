@@ -1,0 +1,83 @@
+[project]
+name = "tollbooth"
+version = "0.1.0"
+description = "Prototype"
+readme = "README.md"
+requires-python = ">=3.12"
+# Add runtime deps when first needed: `uv add pydantic` at the first trust boundary, etc.
+dependencies = []
+
+[project.scripts]
+tollbooth = "tollbooth:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "tollbooth"
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest",
+    "pytest-asyncio",
+    "pytest-cov",
+    "pytest-timeout",
+    "ruff",
+]
+
+# --- Tooling ------------------------------------------------------------------
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
+# Mechanize AGENTS.md rules: no blind `except Exception`, no bare `# type: ignore`, no `Any`,
+# time only through the injected clock, structured concurrency only.
+extend-select = ["BLE", "PGH", "ANN401", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"asyncio.gather".msg = "Use asyncio.TaskGroup."
+"asyncio.wait_for".msg = "Use clock.timeout() so tests can control time."
+"asyncio.timeout".msg = "Use clock.timeout() so tests can control time."
+"asyncio.sleep".msg = "Use clock.sleep() so tests can control time."
+"time.time".msg = "Use clock.now() so tests can control time."
+"time.monotonic".msg = "Use clock.monotonic() so tests can control time."
+"time.sleep".msg = "Blocks the event loop; use clock.sleep()."
+
+[tool.ruff.lint.per-file-ignores]
+# The one place real time is read (SystemClock), and the gate script.
+"src/tollbooth/clock.py" = ["TID251"]
+"scripts/*" = ["TID251"]
+# The test-only FakeClock yields to the event loop with asyncio.sleep(0).
+"tests/fake_clock.py" = ["TID251"]
+
+[tool.ruff.format]
+# ruff also formats ```python fences in Markdown; keep DESIGN.md out of the gate.
+exclude = ["*.md"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests", "scripts"]
+strict = true
+disallow_any_generics = true
+warn_return_any = true
+warn_unused_ignores = true
+enable_error_code = ["ignore-without-code"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = ["-ra", "-q", "--strict-markers", "--strict-config"]
+filterwarnings = ["error"]
+# A hung test fails after 30 s with a traceback, and the rest of the run still reports
+# (pytest-timeout; faulthandler_exit_on_timeout would kill the whole run instead).
+timeout = 30
+
+[tool.coverage.run]
+source = ["src"]
+branch = true

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Bash(uv run python scripts/verify.py)",
+      "Bash(uv run python scripts/verify.py --fix)",
+      "Bash(uv run python scripts/verify.py --stats)",
+      "Bash(uv run pytest:*)",
+      "Bash(uv run ruff check:*)",
+      "Bash(uv run ruff format:*)",
+      "Bash(uv run mypy:*)",
+      "Bash(make verify)",
+      "Bash(make fix)",
+      "Bash(make stats)",
+      "Bash(make test)",
+      "Bash(make lint)",
+      "Bash(make types)",
+      "Bash(make format)",
+      "Bash(make cov)"
+    ],
+    "ask": [
+      "Bash(uv run python scripts/verify.py --reset)",
+      "Bash(make reset)",
+      "Bash(make clean)"
+    ],
+    "deny": [
+      "Bash(pip:*)",
+      "Bash(pip3:*)",
+      "Bash(uv pip:*)",
+      "Bash(python -m pip:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Edit(.verify_state.json)",
+      "Write(.verify_state.json)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/ruff_fix.sh\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

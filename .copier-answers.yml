@@ -1,0 +1,10 @@
+# Managed by copier: do not edit by hand. Pull template updates with `make update-template`.
+_commit: v0.5.0
+_src_path: git+ssh://git@github.com/annguy3n/forge.git
+async_runtime: true
+author_email: ''
+author_name: ''
+description: Prototype
+package_name: tollbooth
+project_name: tollbooth
+python_version: '3.12'
