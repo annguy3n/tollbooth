@@ -57,7 +57,7 @@ The owner's, in the owner's words, each with how this prototype treats it.
 | A1 | A hosted URL can be live within the first 90 minutes | **Confirmed (2026-12-14).** A spike container was live on Render's free tier 38 s after the service was created, and slice 1's real app was serving `/docs` and a `budget_exhausted` refusal at the public URL minutes after the slice started, well inside the 90. |
 | A2 | The simulated backend is a fair model of a real one under load | **Accepted by the owner as modelled below; not confirmable here.** Parameters are visible so a reviewer can judge. |
 | A3 | Models act on structured refusals better than on bare errors (429) | **Supported by a small spike, not confirmed.** Haiku and Sonnet subagents, 6 one-shot situations, 2 runs each: a good next step in 24 of 24 with structured refusals and 8 of 24 with bare errors (0 of 8 on the two budget cases). Small sample, questionnaire rather than a real tool loop, scoring rules written by the agent. Treated as supported, not confirmed **[decided]**; a proper LLM eval comes later. |
-| A4 | Models can wait if we give an appropriate `retry_after` | **Partly confirmed by spike (2026-12-14).** Four model subagents (2 Haiku, 2 Sonnet) were each given a real call on the live service that drew a 9 to 27 s promise, with no instruction to wait. All four waited the quoted time and were admitted. Only 2 of 4 got in on the first return: the other two waited through a background command, came back about 6 s late, and missed the 5 s promise window. So models do wait, but not precisely; see Open questions. |
+| A4 | Models can wait if we give an appropriate `retry_after` | **Partly confirmed by spike (2026-12-14).** Four model subagents (2 Haiku, 2 Sonnet) were each given a real call on the live service that drew a 9 to 27 s promise, with no instruction to wait. All four waited the quoted time and were admitted. Only 2 of 4 got in on the first return: the other two waited through a background command, came back about 6 s late, and missed the 5 s promise window. So models do wait, but not precisely. Mitigation **[decided]**: a wait tool (below). Rerun with a throwaway wait endpoint, same prompt, nothing said about the tool: all 4 found it in the refusal's next step, used it, and were admitted on the first return, 0 to 1.8 s after the slot opened (server log), inside the 5 s window. Four runs, one harness. |
 | A5 | One instance is enough for the demo | **Untested** until deployed. Render's free tier sleeps when idle: the first request after that is slow and state is reset (accepted). |
 | A6 | We can give a reasonable up-front guesstimate of what a request will consume (for example from `EXPLAIN`: full table scan or not, size of the result) | **Assumed.** `cost` on every call is that guesstimate. The simulated backend draws actual consumption around it, with a visible error parameter. |
 | A7 | Service requests are cancellable | **Assumed.** Used to stop a call that reaches its hold, and to release everything when a client disconnects. |
@@ -132,6 +132,22 @@ a client that just waits and resends the same request redeems it; no token needs
 - Asking for a larger cost than promised forfeits the promise; the response says so.
 - Promise times are quoted against 0.7 x the current limit, so one cut by the feedback loop
   (below) never breaks a promise that was already made.
+
+**Wait tool** **[decided: a separate endpoint, validated by spike]**. Agents wait imprecisely when the waiting
+is theirs to do (A4), so the server offers to do it:
+`GET /v1/tasks/{id}/wait?agent_id=...` holds the request open until the caller's promised slot
+opens, then answers `ready` with the time left in the window. The agent resends its call right
+away; it never has to sleep or measure time itself.
+
+- It is optional. A client that sleeps `retry_after_s` on its own is still admitted.
+- Every refusal whose retry is a `promise` names the wait tool in `next_steps`.
+- No live promise for that caller: answered at once, with `previous_promise` if one was lost.
+- If the slot moves while the caller is waiting (a limit cut, slice 4), the wait simply runs
+  to the new time, so the caller never has to handle the move. If the promise is revoked, the
+  wait ends with the same refusal a call would get.
+- The hold is bounded by `max_wait_s`, goes through `Clock`, and is cancellable: a client that
+  disconnects stops the wait and keeps its promise until the window closes.
+- In scenarios, a wait-tool client is modelled as returning exactly when its slot opens.
 
 **When a promise cannot be kept** **[decided: new `retry_after` plus a reason]**. The client
 learns it on its next contact, early or on time. The response carries
@@ -295,10 +311,13 @@ simulated backend's parameters or reset the demo.
 
 ### Slice 3: simulated backend and scenarios (S1, S2)
 
-- Scope: the backend model, cancel at the hold, discrete-event engine, checker, `fanout` and
+- Scope: the wait tool; the backend model, cancel at the hold, discrete-event engine, checker,
+  `fanout` and
   `herd` with the baseline limiter, `POST /v1/scenarios/{name}/run {seed, params}`.
 - Acceptance: S1 and S2 pass over 200 seeds at a fixed limit; same seed, identical output.
-- Tests: determinism (I7); fault injection for hang, timeout, disconnect and backend error;
+- Tests: determinism (I7); wait tool over ASGI with `FakeClock` (returns at the slot, then the
+  call is admitted; disconnect mid-wait keeps the promise); fault injection for hang, timeout,
+  disconnect and backend error;
   one test that a deliberately broken core makes the checker fail.
 
 ### Slice 4: stress (S3, S4)
@@ -326,8 +345,8 @@ simulated backend's parameters or reset the demo.
   show up in `fanout` or the owner asks.
 - Top up a running call instead of cancelling it at its hold: when `estimate_exceeded` wastes
   a visible share of work in the scenarios.
-- Server-side waiting (the server holds a short wait open instead of refusing): if A4 fails,
-  that is, models or their harnesses cannot wait reliably.
+- Waiting inside the call itself (the call is held open and then runs, with no refusal at all):
+  if agents still miss windows with the wait tool.
 - Fairness between tasks (per-task share of the promise queue): when a scenario shows one
   fanned-out task pushing another task's waits to `max_wait_s`.
 - Sub-budgets per subagent or a task tree: when a subagent starves its siblings in `fanout`.
@@ -353,7 +372,8 @@ simulated backend's parameters or reset the demo.
   slots, so the backend can briefly see more than the limit. A short window keeps this small.
 - **Promise window against imprecise waiters.** In the A4 spike, half the agents returned later
   than the 5 s window because their own tooling added delay, lost the promise and queued
-  again. A wider window or server-side waiting would fix it; undecided.
+  again. With the wait tool all four returned in time, so the window stays at 5 s; agents
+  that ignore the tool and sleep on their own can still miss it.
 - **Scope against the 5-hour box** **[decided]**. Five slices, the last two heavy. The main
   degradation and overload chart is never cut. If time runs short, cut in this order: outage
   (the block, the health check and its scenario), live backend controls, baseline limiter.
